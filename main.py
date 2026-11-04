@@ -12,7 +12,7 @@ import ccxt
 import io
 from flask import Flask
 from threading import Thread
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 import xml.etree.ElementTree as ET
 import finnhub
@@ -23,7 +23,7 @@ from ml_engine import ml_engine
 load_dotenv()
 nest_asyncio.apply()
 
-print("⚡ Initialisation de Symbiosis Algorithm Trading V8.6 (100 Bots - Scan 10m - Seuil 65%)...", flush=True)
+print("⚡ Initialisation de Symbiosis Algorithm Trading V9.0 (100 Bots | Scan 10m | Seuil 71% | Insiders Intégrés | Audit)...", flush=True)
 analyzer = SentimentIntensityAnalyzer()
 binance = ccxt.binance({'enableRateLimit': True})
 
@@ -31,7 +31,7 @@ binance = ccxt.binance({'enableRateLimit': True})
 app = Flask('')
 @app.route('/')
 def home():
-    return "🟢 Symbiosis Algorithm Trading V8.6 (100 Bots | Scan 10m | Seuil 65%) Online."
+    return "🟢 Symbiosis Algorithm Trading V9.0 (100 Bots | Scan 10m | Seuil 71% | Insiders & Audit) Online."
 def run():
     port = int(os.environ.get("PORT", 10000))
     app.run(host='0.0.0.0', port=port)
@@ -46,7 +46,134 @@ JSONBIN_KEY = os.getenv('JSONBIN_KEY')
 FINNHUB_KEY = os.getenv('FINNHUB_KEY')
 finnhub_client = finnhub.Client(api_key=FINNHUB_KEY) if FINNHUB_KEY else None
 
-# --- MARCHÉS ET RISQUE ---
+
+# =====================================================================
+# AGENT WEB INTÉGRÉ : SCRUTATION DES INITIÉS (SEC FORM 4 + ORDERBOOK)
+# =====================================================================
+class InsiderEngine:
+    CACHE_TTL = 2 * 3600  # Cache de 2h pour respecter la limite d'appels Finnhub
+
+    INSIDER_PROXIES = {
+        'Or':        ['NEM', 'GOLD', 'AEM', 'WPM', 'FNV'],
+        'Argent':    ['PAAS', 'AG', 'HL', 'CDE', 'WPM'],
+        'Platine':   ['SBSW', 'PLG', 'NEM'],
+        'Crude Oil': ['XOM', 'CVX', 'COP', 'OXY', 'SLB', 'HAL'],
+        'Bitcoin':   ['MSTR', 'COIN', 'MARA', 'RIOT', 'CLSK'],
+        'Solana':    ['COIN', 'HOOD', 'SQ']
+    }
+
+    def __init__(self, fh_client):
+        self.client = fh_client
+        self.cache = {}
+
+    def analyze_insiders(self, asset_name: str, binance_client=None) -> tuple[float, dict]:
+        now = time.time()
+        cached = self.cache.get(asset_name)
+        if cached and (now - cached['timestamp']) < self.CACHE_TTL:
+            return cached['score'], cached['details']
+
+        if not self.client:
+            return 0.0, {
+                'score': 0.0, 'buy_usd': 0.0, 'sell_usd': 0.0,
+                'buyers_count': 0, 'sellers_count': 0, 'mspr_avg': 0.0,
+                'ob_imbalance_pct': 0.0, 'notable_trades': []
+            }
+
+        tickers = self.INSIDER_PROXIES.get(asset_name, [])
+        today_str = datetime.now().strftime('%Y-%m-%d')
+        from_30d = (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d')
+        from_90d = (datetime.now() - timedelta(days=90)).strftime('%Y-%m-%d')
+
+        total_buy_usd = 0.0
+        total_sell_usd = 0.0
+        unique_buyers = set()
+        unique_sellers = set()
+        mspr_values = []
+        notable_trades = []
+
+        for sym in tickers:
+            try:
+                tx_resp = self.client.stock_insider_transactions(sym, _from=from_30d, to=today_str)
+                transactions = tx_resp.get('data', []) if isinstance(tx_resp, dict) else []
+
+                for tx in transactions:
+                    code = str(tx.get('transactionCode', '')).upper().strip()
+                    change = float(tx.get('change', 0) or 0)
+                    price = float(tx.get('transactionPrice', 0) or 0)
+                    insider_name = tx.get('name', 'Inconnu')
+                    usd_val = abs(change * price)
+
+                    if usd_val < 25000:
+                        continue
+
+                    if code == 'P' and change > 0:
+                        total_buy_usd += usd_val
+                        unique_buyers.add(f"{sym}:{insider_name}")
+                        if usd_val >= 100000:
+                            notable_trades.append(f"🟢 ACHAT {sym} par {insider_name} ({usd_val:,.0f}$)")
+                    elif code == 'S' and change < 0:
+                        total_sell_usd += usd_val
+                        unique_sellers.add(f"{sym}:{insider_name}")
+                        if usd_val >= 500000:
+                            notable_trades.append(f"🔴 VENTE {sym} par {insider_name} ({usd_val:,.0f}$)")
+
+                sent_resp = self.client.stock_insider_sentiment(sym, _from=from_90d, to=today_str)
+                sent_data = sent_resp.get('data', []) if isinstance(sent_resp, dict) else []
+                if sent_data:
+                    latest_mspr = float(sent_data[-1].get('mspr', 0) or 0)
+                    mspr_values.append(latest_mspr / 100.0)
+
+            except Exception:
+                pass
+
+        weighted_buy = total_buy_usd * 2.5
+        weighted_sell = total_sell_usd * 1.0
+        total_flow = weighted_buy + weighted_sell
+        flow_score = (weighted_buy - weighted_sell) / total_flow if total_flow > 0 else 0.0
+
+        cluster_bonus = 0.25 if len(unique_buyers) >= 3 else (0.10 if len(unique_buyers) == 2 else 0.0)
+        if len(unique_sellers) >= 5 and len(unique_buyers) == 0:
+            cluster_bonus = -0.20
+
+        mspr_avg = sum(mspr_values) / len(mspr_values) if mspr_values else 0.0
+
+        ob_imbalance = 0.0
+        if asset_name in ('Bitcoin', 'Solana') and binance_client is not None:
+            try:
+                pair = 'BTC/USDT' if asset_name == 'Bitcoin' else 'SOL/USDT'
+                ob = binance_client.fetch_order_book(pair, limit=50)
+                bid_vol = sum(b[0] * b[1] for b in ob['bids'][:50])
+                ask_vol = sum(a[0] * a[1] for a in ob['asks'][:50])
+                if (bid_vol + ask_vol) > 0:
+                    ob_imbalance = (bid_vol - ask_vol) / (bid_vol + ask_vol)
+            except Exception:
+                ob_imbalance = 0.0
+
+        if asset_name in ('Bitcoin', 'Solana'):
+            final_score = (flow_score * 0.40) + (mspr_avg * 0.20) + (ob_imbalance * 0.40) + cluster_bonus
+        else:
+            final_score = (flow_score * 0.55) + (mspr_avg * 0.30) + cluster_bonus
+
+        final_score = max(-1.0, min(1.0, round(final_score, 4)))
+
+        details = {
+            'score': final_score,
+            'buy_usd': total_buy_usd,
+            'sell_usd': total_sell_usd,
+            'buyers_count': len(unique_buyers),
+            'sellers_count': len(unique_sellers),
+            'mspr_avg': round(mspr_avg * 100, 1),
+            'ob_imbalance_pct': round(ob_imbalance * 100, 1),
+            'notable_trades': notable_trades[:3]
+        }
+
+        self.cache[asset_name] = {'score': final_score, 'details': details, 'timestamp': now}
+        return final_score, details
+
+insider_engine = InsiderEngine(finnhub_client)
+
+
+# --- MARCHÉS ET RISQUE V9.0 ---
 ASSETS = {
     'Solana': 'SOL/USDT',
     'Bitcoin': 'BTC/USDT',
@@ -72,9 +199,12 @@ FUNDING_RATE_DAY = 0.0006 # 0.06% / jour
 COUT_PAR_LEG = FRAIS_EXCHANGE + SPREAD + SLIPPAGE  # 0.001 (0.10%) par leg
 
 MARGIN_PER_TRADE = 0.25   # 25% du capital de base par trade
-SIGNAL_THRESHOLD = 65     # REHAUSSÉ À 65% (au lieu de 55%) pour exiger une forte conviction
+SIGNAL_THRESHOLD = 71     # REHAUSSÉ À 71% (anti-overtrading strict)
+MAX_POSITIONS_PER_BOT = 1 # 1 SEULE position active simultanée par bot
 INCUBATION_DAYS = 14      # 2 semaines d'observation avant l'entrée en chasse des Méta-Bots
-COOLDOWN_SECONDS = 1800   # 30 minutes d'attente après un Stop-Loss sur le même actif
+COOLDOWN_WIN_SECONDS = 2700  # 45 minutes de repos après un trade gagnant
+COOLDOWN_LOSS_SECONDS = 5400 # 90 minutes de repos après un Stop-Loss
+MIN_ATR_FLOOR_PCT = 0.20     # Plancher d'ATR minimum (0.20%) pour couvrir largement les frais
 
 FINNHUB_SYMBOLS = {
     'Solana':    [],
@@ -97,10 +227,6 @@ RSS_FALLBACK = {
 }
 
 FUTURES_ASSETS = {'Or', 'Platine', 'Crude Oil', 'Argent'}
-CORREL_GROUPS = {
-    'crypto': ['Bitcoin', 'Solana'],
-    'precious_metals': ['Or', 'Argent', 'Platine'],
-}
 
 
 # =====================================================================
@@ -156,7 +282,7 @@ def create_pb(value, min_val, max_val, length=10):
 
 
 # =====================================================================
-# GÉNÉRATION DES 100 BOTS V8.6 (AVEC LE CHAMPION HISTORIQUE V7)
+# GÉNÉRATION DES 100 BOTS V9.0 (INCLUT LES BOTS INSIDER_WHALE)
 # =====================================================================
 TRADER_PROFILES = {}
 BOT_META = {}
@@ -173,12 +299,13 @@ def register_bot(name, weights, mode, famille, stars_val, desc, meta_type=None, 
         "special": special
     }
 
-# ── 1. FAMILLE CONFIRMATION & STRUCTURE (22 Bots : Inclut Kelly_Optimizer_V7_Confirm !) ──
+# ── 1. FAMILLE CONFIRMATION & INSIDERS (22 Bots) ──
 CONFIRM_SPECS = [
-    ("Kelly_Optimizer_V7_Confirm",  {"ema":0.25,"rsi":0.20,"stoch":0.10,"macd":0.25,"bb":0.10,"news":0.10}, 5.0, None, "Le Champion #1 historique de la V7 conservé avec ses poids exacts."),
-    ("Opti_Data_Driven_Confirm",    {"ema":0.25,"macd":0.25,"rsi":0.25,"news":0.25}, 5.0, None, "Champion WR (75% en V7) : équilibre 4 piliers en mode confirmation."),
-    ("Tendance_Douce_Confirm",      {"ema":0.35,"macd":0.25,"rsi":0.20,"news":0.15,"stoch":0.05}, 4.5, None, "Suit la tendance 1h avec validation momentum 5m."),
-    ("Ichimoku_Cloud_Confirm",      {"ichimoku":0.50,"ema":0.25,"macd":0.15,"news":0.10}, 4.5, None, "Cassure du nuage Ichimoku + croisement Tenkan/Kijun."),
+    ("Kelly_Optimizer_V7_Confirm",  {"ema":0.25,"rsi":0.20,"stoch":0.10,"macd":0.25,"bb":0.10,"news":0.10}, 5.0, None, "Le Champion #1 historique de la V7 (corrigé pour éviter l'auto-annulation)."),
+    ("Opti_Data_Driven_Confirm",    {"ema":0.25,"macd":0.25,"rsi":0.25,"news":0.25}, 5.0, None, "Équilibre 4 piliers en mode confirmation."),
+    ("Insider_SEC_Whale_Confirm",   {"insider":0.45,"obv":0.30,"ema":0.25}, 5.0, "INSIDER", "Suit les achats massifs des dirigeants SEC Form 4 (Code P) et l'OBV."),
+    ("Insider_Cluster_Sniper_Confirm",{"insider":0.50,"supertrend":0.25,"macd":0.25}, 5.0, "INSIDER", "Déclenche sur Cluster Buying d'initiés aligné avec le Supertrend."),
+    ("Insider_Orderbook_Wall_Confirm",{"insider":0.40,"vwap":0.30,"obv":0.30}, 5.0, "INSIDER", "Exploite les murs d'achat du carnet d'ordres et le MSPR institutionnel."),
     ("Ichimoku_MACD_Confirm",       {"ichimoku":0.45,"macd":0.35,"ema":0.20}, 5.0, None, "Structure temporelle Ichimoku + accélération MACD."),
     ("Supertrend_Pure_Confirm",     {"supertrend":0.45,"ema":0.30,"macd":0.25}, 4.5, None, "Vrai Supertrend ATR + tendance macro."),
     ("OBV_Flow_Confirm",            {"obv":0.45,"ema":0.30,"macd":0.25}, 4.5, None, "Suit l'accumulation des volumes dans le sens de la tendance."),
@@ -190,13 +317,12 @@ CONFIRM_SPECS = [
     ("MTF_Volume_Pullback_Confirm", {"pullback":0.45,"obv":0.35,"macd":0.20}, 5.0, "PULLBACK", "Repli 5m soutenu par un flux de volume OBV positif."),
     ("MTF_Smart_Pullback_Confirm",  {"pullback":0.50,"ichimoku":0.30,"news":0.20}, 4.5, "PULLBACK", "Pullback sur tendance Ichimoku et catalyseur news."),
     ("Keltner_Squeeze_Confirm",     {"squeeze":0.55,"macd":0.25,"obv":0.20}, 5.0, "SQUEEZE", "Détecte les compressions extrêmes de volatilité et prend l'explosion."),
-    ("Bollinger_Blast_Squeeze_Confirm", {"squeeze":0.50,"ema":0.30,"supertrend":0.20}, 5.0, "SQUEEZE", "Chasseur de réveil de volatilité post-consolidation."),
     ("Apex_Coiled_Squeeze_Confirm", {"squeeze":0.45,"obv":0.35,"ml":0.20}, 5.0, "SQUEEZE", "Ressort comprimé validé par les volumes et le ML."),
     ("London_Open_Killzone_Confirm",{"ema":0.35,"vwap":0.35,"obv":0.30}, 4.5, "KILLZONE", "Ne trade que pendant les ouvertures institutionnelles Londres/NY."),
     ("NY_WallStreet_Killzone_Confirm",{"macd":0.35,"supertrend":0.35,"vwap":0.30}, 5.0, "KILLZONE", "Capte le flux directionnel de Wall Street (13h-16h UTC)."),
     ("Instit_Flow_Killzone_Confirm",{"ichimoku":0.40,"obv":0.35,"ml":0.25}, 5.0, "KILLZONE", "Haute liquidité uniquement : évite 100% du bruit nocturne."),
     ("Asset_Master_Specialist_Confirm", {"ema":0.30,"macd":0.30,"supertrend":0.20,"obv":0.20}, 5.0, "SPECIALIST", "Augmente ses mises sur ses actifs gagnants et boycotte ses actifs perdants."),
-    ("Sector_Hunter_Specialist_Confirm",{"ichimoku":0.35,"vwap":0.35,"ml":0.30}, 5.0, "SPECIALIST", "Sélectionne automatiquement ses marchés de prédilection."),
+    ("Sector_Hunter_Specialist_Confirm",{"ichimoku":0.35,"vwap":0.35,"insider":0.30}, 5.0, "SPECIALIST", "Sélectionne ses marchés de prédilection avec validation Insider."),
 ]
 for n, w, s, spec, d in CONFIRM_SPECS:
     register_bot(n, w, "CONFIRM", "Confirmation", s, d, special=spec)
@@ -204,9 +330,9 @@ for n, w, s, spec, d in CONFIRM_SPECS:
 # ── 2. FAMILLE RETOURNEMENT & ANTICIPATION DE CHOCS (18 Bots) ──
 RETOURN_SPECS = [
     ("RSI_Extreme_Retourn",         {"rsi":0.55,"bb":0.25,"stoch":0.20}, 4.5, None, "Achète la survente confirmée par bougie de rejet."),
-    ("Bollinger_Fade_Retourn",      {"bb":0.50,"rsi":0.30,"stoch":0.20}, 4.5, None, "Rebond élastique sur les bandes de Bollinger extrêmes."),
     ("VWAP_Bounce_Retourn",         {"vwap":0.50,"rsi":0.30,"bb":0.20}, 4.5, None, "Ramène le prix vers son VWAP journalier après un excès."),
     ("OBV_Divergence_Retourn",      {"obv":0.50,"rsi":0.30,"bb":0.20}, 4.5, None, "Détecte les vraies divergences Prix vs Volume OBV (anticipe les chutes)."),
+    ("Insider_Divergence_Retourn",  {"insider":0.45,"stophunt":0.35,"rsi":0.20}, 5.0, "INSIDER", "Achète les mèches de panique lorsque les Insiders SEC accumulent en secret."),
     ("Williams_Snap_Retourn",       {"williams":0.50,"rsi":0.25,"stoch":0.25}, 4.0, None, "Exploite les zones extrêmes de Williams %R (-80 / -20)."),
     ("Double_Band_Retourn",         {"bb":0.45,"vwap":0.45,"rsi":0.10}, 4.5, None, "Double élastique statistique : Bollinger + écart VWAP."),
     ("Exhaustion_Hunter_Retourn",   {"rsi":0.35,"stoch":0.35,"obv":0.30}, 4.5, None, "Repère l'essoufflement des mouvements avec divergence OBV."),
@@ -227,21 +353,21 @@ for n, w, s, spec, d in RETOURN_SPECS:
 
 # ── 3. FAMILLE CAMÉLÉON (15 Bots : Confirmation si ADX >= 25, Retournement si ADX < 25) ──
 CAMELEON_SPECS = [
+    ("Mirage_Tactique_Cameleon",    {"pullback":0.35,"macd":0.20,"stophunt":0.25,"rsi":0.20}, 5.0, None, "Le Champion #1 : Pullback en tendance (ADX>=25), StopHunt en range."),
+    ("Insider_SmartMoney_Cameleon", {"insider":0.35,"pullback":0.25,"stophunt":0.20,"obv":0.20}, 5.0, "INSIDER", "Caméléon guidé par les flux d'initiés SEC et le carnet d'ordres."),
     ("Proteus_Alpha_Cameleon",      {"ema":0.25,"macd":0.25,"rsi":0.25,"bb":0.25}, 5.0, None, "Bascule entre suivi EMA/MACD (ADX>=25) et rebond RSI/BB (ADX<25)."),
     ("Morph_Instit_Cameleon",       {"vwap":0.35,"obv":0.35,"ema":0.15,"rsi":0.15}, 5.0, None, "VWAP/OBV en cassure en tendance, et en rebond en range."),
     ("Regime_Master_Cameleon",      {"supertrend":0.30,"macd":0.20,"rsi":0.25,"bb":0.25}, 5.0, None, "Supertrend en marché directionnel, Bollinger/RSI en range."),
-    ("ADX_Shifter_Cameleon",        {"ichimoku":0.30,"ema":0.20,"williams":0.25,"stoch":0.25}, 4.5, None, "Ichimoku en tendance, Williams/Stoch en consolidation."),
     ("Dual_Brain_Cameleon",         {"ema":0.20,"macd":0.20,"vwap":0.30,"rsi":0.30}, 5.0, None, "Double cerveau quantitatif adaptatif selon le régime ADX."),
     ("Quantum_Switch_Cameleon",     {"supertrend":0.25,"ichimoku":0.25,"bb":0.25,"obv":0.25}, 5.0, None, "Inverse sa lecture des bandes et du volume en range."),
     ("Adaptive_Kelly_Cameleon",     {"ema":0.25,"macd":0.25,"rsi":0.20,"bb":0.20,"news":0.10}, 5.0, None, "Combine le sizing Demi-Kelly avec le changement de régime ADX."),
-    ("Mirage_Tactique_Cameleon",    {"pullback":0.35,"macd":0.20,"stophunt":0.25,"rsi":0.20}, 5.0, None, "Pullback en tendance (ADX>=25), Chasse aux mèches en range (ADX<25)."),
     ("Janus_Bidirection_Cameleon",  {"squeeze":0.35,"supertrend":0.20,"bb":0.25,"vwap":0.20}, 5.0, None, "Squeeze/Supertrend en tendance, retour VWAP en range."),
-    ("Vortex_Regime_Cameleon",      {"ichimoku":0.25,"macd":0.25,"vwap":0.25,"rsi":0.25}, 4.5, None, "Capte tous les états du marché sans jamais rester bloqué."),
     ("Synapse_Flex_Cameleon",       {"ema":0.20,"obv":0.30,"bb":0.25,"williams":0.25}, 4.5, None, "Lit le flux OBV en confirmation ou en divergence."),
     ("Horizon_Switch_Cameleon",     {"ema":0.30,"news":0.20,"rsi":0.25,"vwap":0.25}, 4.5, None, "Intègre les news en tendance et joue la valeur VWAP en range."),
     ("Prism_Specialist_Cameleon",   {"supertrend":0.20,"macd":0.20,"bb":0.20,"rsi":0.20,"vwap":0.20}, 5.0, "SPECIALIST", "Caméléon ADX doublé d'une mémoire de rentabilité par actif."),
     ("Killzone_Elite_Cameleon",     {"ema":0.25,"vwap":0.25,"stophunt":0.25,"obv":0.25}, 5.0, "KILLZONE", "Caméléon actif uniquement pendant les heures Londres/NY."),
     ("Omni_Weather_Cameleon",       {"ema":0.20,"macd":0.20,"rsi":0.20,"bb":0.20,"ml":0.20}, 5.0, None, "All-Weather : combine régime ADX et prédiction ML."),
+    ("AutoThresh_Prime_Cameleon",   {"pullback":0.30,"squeeze":0.25,"stophunt":0.25,"ml":0.20}, 5.0, "AUTOTHRESH", "Caméléon d'élite à seuil auto-ajusté."),
 ]
 for n, w, s, spec, d in CAMELEON_SPECS:
     register_bot(n, w, "CAMELEON", "Caméléon", s, d, special=spec)
@@ -252,7 +378,7 @@ ML_SPECS = [
     ("ML_Trend_Leader_Confirm",     {"ml":0.55,"ema":0.25,"macd":0.20}, "CONFIRM", 5.0, None, "Le ML dirige, l'EMA et le MACD valident la tendance."),
     ("ML_Pullback_Pro_Confirm",     {"ml":0.50,"pullback":0.35,"obv":0.15}, "CONFIRM", 5.0, "PULLBACK", "Combine prédiction ML et achat sur repli dans la tendance 1h."),
     ("ML_Squeeze_Break_Confirm",    {"ml":0.50,"squeeze":0.35,"macd":0.15}, "CONFIRM", 5.0, "SQUEEZE", "Déclenche sur compression de volatilité validée par l'IA."),
-    ("ML_Volume_Flow_Confirm",      {"ml":0.50,"obv":0.30,"vwap":0.20}, "CONFIRM", 4.5, None, "Le ML combiné aux flux de volumes institutionnels."),
+    ("ML_Insider_Quant_Confirm",    {"ml":0.45,"insider":0.35,"obv":0.20}, "CONFIRM", 5.0, "INSIDER", "Fusionne l'arbre GradientBoosting avec les transactions d'initiés SEC."),
     ("ML_Macro_News_Confirm",       {"ml":0.50,"news":0.30,"ema":0.20}, "CONFIRM", 4.5, None, "Combine l'IA prédictive et le sentiment des actualités."),
     ("ML_Kelly_Master_Confirm",     {"ml":0.60,"ema":0.20,"macd":0.20}, "CONFIRM", 5.0, None, "Signal ML dominant avec gestion de mise Demi-Kelly."),
     ("ML_Killzone_Sniper_Confirm",  {"ml":0.55,"vwap":0.25,"obv":0.20}, "CONFIRM", 5.0, "KILLZONE", "IA active uniquement sur les sessions de Londres et New York."),
@@ -273,15 +399,15 @@ RL_SPECS = [
     ("RL_Conservative_Confirm",     {"ema":0.25,"macd":0.25,"ichimoku":0.20,"rsi":0.15,"news":0.15}, "CONFIRM", 0.05, None, "Ajuste doucement ses poids (LR=5%) après chaque trade."),
     ("RL_Pullback_Learner_Confirm", {"pullback":0.30,"ema":0.25,"obv":0.25,"ml":0.20}, "CONFIRM", 0.10, "PULLBACK", "Apprend par renforcement à doser ses entrées sur repli."),
     ("RL_Squeeze_Mutant_Confirm",   {"squeeze":0.30,"supertrend":0.25,"macd":0.25,"obv":0.20}, "CONFIRM", 0.10, "SQUEEZE", "Optimise ses poids sur les sorties de compression."),
-    ("RL_Volume_Specialist_Confirm",{"obv":0.30,"vwap":0.30,"macd":0.20,"ema":0.20}, "CONFIRM", 0.08, "SPECIALIST", "Double adaptation : ajuste ses poids ET sélectionne ses actifs."),
+    ("RL_Volume_Specialist_Confirm",{"obv":0.30,"vwap":0.30,"macd":0.20,"insider":0.20}, "CONFIRM", 0.08, "SPECIALIST", "Double adaptation : ajuste ses poids (dont Insider) ET sélectionne ses actifs."),
     ("RL_AutoThresh_Confirm",       {"ema":0.25,"supertrend":0.25,"obv":0.25,"ml":0.25}, "CONFIRM", 0.08, "AUTOTHRESH", "Adapte ses poids ET relève son seuil d'entrée en cas d'échec."),
     ("RL_Killzone_Adapt_Confirm",   {"vwap":0.30,"obv":0.30,"ema":0.20,"ml":0.20}, "CONFIRM", 0.10, "KILLZONE", "Apprentissage par renforcement concentré sur Londres/NY."),
-    ("RL_Balanced_Confirm",         {"ema":0.15,"macd":0.15,"pullback":0.20,"ichimoku":0.15,"obv":0.15,"ml":0.20}, "CONFIRM", 0.08, None, "Part d'un profil équilibré et forge sa spécialité."),
+    ("RL_Balanced_Confirm",         {"ema":0.15,"macd":0.15,"pullback":0.20,"insider":0.15,"obv":0.15,"ml":0.20}, "CONFIRM", 0.08, None, "Part d'un profil équilibré (avec Insider) et forge sa spécialité."),
     ("RL_Reversal_Fast_Retourn",    {"rsi":0.25,"bb":0.25,"vwap":0.25,"obv":0.25}, "RETOURN", 0.12, None, "Apprentissage rapide (LR=12%) sur les retournements."),
     ("RL_StopHunt_Learner_Retourn", {"stophunt":0.35,"vwap":0.25,"obv":0.20,"rsi":0.20}, "RETOURN", 0.10, "STOPHUNT", "Apprend à identifier les meilleures mèches de liquidation."),
     ("RL_AutoThresh_Retourn",       {"stophunt":0.30,"bb":0.25,"vwap":0.25,"ml":0.20}, "RETOURN", 0.08, "AUTOTHRESH", "Devient ultra-sélectif après un Stop-Loss en mode retournement."),
     ("RL_Specialist_Retourn",       {"rsi":0.25,"stophunt":0.25,"bb":0.25,"vwap":0.25}, "RETOURN", 0.10, "SPECIALIST", "Mémorise les actifs propices au retour à la moyenne."),
-    ("RL_Omni_Brain_Cameleon",      {"ema":0.20,"pullback":0.15,"stophunt":0.15,"bb":0.15,"vwap":0.15,"ml":0.20}, "CAMELEON", 0.08, None, "Caméléon ADX qui réécrit ses propres poids après chaque trade."),
+    ("RL_Omni_Brain_Cameleon",      {"ema":0.15,"pullback":0.20,"stophunt":0.20,"insider":0.15,"vwap":0.10,"ml":0.20}, "CAMELEON", 0.08, None, "Caméléon ADX qui réécrit ses propres poids après chaque trade."),
     ("RL_Apex_Predator_Cameleon",   {"squeeze":0.20,"supertrend":0.20,"stophunt":0.20,"obv":0.20,"ml":0.20}, "CAMELEON", 0.10, "AUTOTHRESH", "Caméléon + RL + Seuil dynamique auto-ajusté."),
     ("RL_Kelly_Master_Cameleon",    {"ema":0.25,"macd":0.20,"bb":0.20,"vwap":0.15,"ml":0.20}, "CAMELEON", 0.07, "SPECIALIST", "Combine Demi-Kelly, Caméléon ADX, Mémoire d'actif et RL."),
 ]
@@ -312,43 +438,43 @@ register_bot("Le_Permabull_Temoin",    {}, "TEMOIN", "Témoin", 1.0, "Toujours L
 register_bot("Le_Permabear_Temoin",    {}, "TEMOIN", "Témoin", 1.0, "Toujours SHORT (-100%). Référence marché baissier.")
 
 
-def get_stars_display(name):
-    meta = BOT_META.get(name, {})
-    n = meta.get("stars", 2.5)
-    full = int(n)
-    half = 1 if (n - full) >= 0.5 else 0
-    return "⭐" * full + ("✨" if half else "") + f" ({n}/5)"
-
-def get_bot_info(name):
-    meta = BOT_META.get(name, {"stars": 2.5, "famille": "Inconnu", "desc": "Aucune description."})
-    return get_stars_display(name), meta["famille"], meta["desc"]
-
-
 # =====================================================================
-# ÉTAT DU PORTEFEUILLE, MÉMOIRE ADAPTATIVE & TRADER HUMAIN
+# ÉTAT DU PORTEFEUILLE, MÉMOIRE D'AUDIT & TRADER HUMAIN
 # =====================================================================
-paper_portfolio = {
-    n: {
-        'capital': 300.0,
-        'initial_capital': 300.0,
-        'peak_capital': 300.0,
-        'max_drawdown': 0.0,
-        'trades': 0,
-        'wins': 0,
-        'total_fees': 0.0,
-        'positions': {},
-        'custom_weights': dict(TRADER_PROFILES[n]) if BOT_META[n]['lr'] > 0 else {},
-        'dynamic_threshold': float(SIGNAL_THRESHOLD), # Démarre à 65.0%
-        'asset_stats': {},
-        'cooldowns': {}
+def create_fresh_portfolio():
+    return {
+        n: {
+            'capital': 300.0,
+            'initial_capital': 300.0,
+            'peak_capital': 300.0,
+            'max_drawdown': 0.0,
+            'trades': 0,
+            'wins': 0,
+            'gross_pnl': 0.0,
+            'total_fees': 0.0,
+            'positions': {},
+            'custom_weights': dict(TRADER_PROFILES[n]) if BOT_META[n]['lr'] > 0 else {},
+            'dynamic_threshold': float(SIGNAL_THRESHOLD),
+            'asset_stats': {},
+            'exit_reasons': {'tp1_be': 0, 'tp2': 0, 'sl': 0, 'friday': 0, 'reversal': 0},
+            'win_durations_min': [],
+            'loss_durations_min': [],
+            'cooldowns': {}
+        }
+        for n in TRADER_PROFILES.keys()
     }
-    for n in TRADER_PROFILES.keys()
-}
+
+paper_portfolio = create_fresh_portfolio()
+db_loaded_successfully = False
 
 meta_state = {
     'experiment_start_time': time.time(),
     'hunt_opened_alert_sent': False,
-    'last_crowd_alert': {}
+    'last_crowd_alert': {},
+    'global_asset_audit': {
+        a: {'trades': 0, 'wins': 0, 'gross_pnl': 0.0, 'fees': 0.0, 'net_pnl': 0.0}
+        for a in ASSETS.keys()
+    }
 }
 
 HUMAN_NAME = "👤 Vous"
@@ -366,28 +492,61 @@ human_trader = {
 
 
 # =====================================================================
-# APPRENTISSAGE PAR L'EXPÉRIENCE (RL + MÉMOIRE D'ACTIF + SEUIL DYNAMIQUE)
+# APPRENTISSAGE PAR L'EXPÉRIENCE & ENREGISTREMENT AUDIT V9.0
 # =====================================================================
-def record_bot_experience(bot_name: str, asset_name: str, signals_snapshot: dict, trade_type: str, profit: float, is_sl: bool):
+def record_bot_experience(
+    bot_name: str, asset_name: str, signals_snapshot: dict, trade_type: str,
+    gross_profit: float, total_fees: float, net_profit: float,
+    exit_reason_key: str, duration_minutes: float
+):
     p = paper_portfolio[bot_name]
     meta = BOT_META.get(bot_name, {})
 
-    if is_sl and profit < 0:
-        p.setdefault('cooldowns', {})[asset_name] = time.time() + COOLDOWN_SECONDS
+    cd_time = COOLDOWN_WIN_SECONDS if net_profit > 0 else COOLDOWN_LOSS_SECONDS
+    p.setdefault('cooldowns', {})[asset_name] = time.time() + cd_time
+    p.setdefault('cooldowns', {})['__GLOBAL__'] = time.time() + (cd_time * 0.5)
 
-    ast_stats = p.setdefault('asset_stats', {}).setdefault(asset_name, {'wins': 0, 'trades': 0, 'pnl': 0.0})
+    p['gross_pnl'] = round(p.get('gross_pnl', 0.0) + gross_profit, 2)
+    ex_dict = p.setdefault('exit_reasons', {'tp1_be': 0, 'tp2': 0, 'sl': 0, 'friday': 0, 'reversal': 0})
+    ex_dict[exit_reason_key] = ex_dict.get(exit_reason_key, 0) + 1
+
+    if net_profit > 0:
+        w_dur = p.setdefault('win_durations_min', [])
+        w_dur.append(round(duration_minutes, 1))
+        if len(w_dur) > 50:
+            p['win_durations_min'] = w_dur[-50:]
+    else:
+        l_dur = p.setdefault('loss_durations_min', [])
+        l_dur.append(round(duration_minutes, 1))
+        if len(l_dur) > 50:
+            p['loss_durations_min'] = l_dur[-50:]
+
+    ast_stats = p.setdefault('asset_stats', {}).setdefault(
+        asset_name, {'wins': 0, 'trades': 0, 'pnl': 0.0, 'gross': 0.0, 'fees': 0.0}
+    )
     ast_stats['trades'] += 1
-    ast_stats['pnl'] = round(ast_stats.get('pnl', 0.0) + profit, 2)
-    if profit > 0:
+    ast_stats['pnl'] = round(ast_stats.get('pnl', 0.0) + net_profit, 2)
+    ast_stats['gross'] = round(ast_stats.get('gross', 0.0) + gross_profit, 2)
+    ast_stats['fees'] = round(ast_stats.get('fees', 0.0) + total_fees, 2)
+    if net_profit > 0:
         ast_stats['wins'] += 1
 
-    # Seuil dynamique borné entre 60% et 82% autour de la nouvelle base de 65%
+    g_ast = meta_state.setdefault('global_asset_audit', {}).setdefault(
+        asset_name, {'trades': 0, 'wins': 0, 'gross_pnl': 0.0, 'fees': 0.0, 'net_pnl': 0.0}
+    )
+    g_ast['trades'] += 1
+    if net_profit > 0:
+        g_ast['wins'] += 1
+    g_ast['gross_pnl'] = round(g_ast.get('gross_pnl', 0.0) + gross_profit, 2)
+    g_ast['fees'] = round(g_ast.get('fees', 0.0) + total_fees, 2)
+    g_ast['net_pnl'] = round(g_ast.get('net_pnl', 0.0) + net_profit, 2)
+
     cur_thresh = p.get('dynamic_threshold', float(SIGNAL_THRESHOLD))
     if meta.get('special') == 'AUTOTHRESH' or meta.get('lr', 0) > 0:
-        if profit > 0:
-            p['dynamic_threshold'] = max(60.0, round(cur_thresh - 1.5, 1))
+        if net_profit > 0:
+            p['dynamic_threshold'] = max(68.0, round(cur_thresh - 1.5, 1))
         else:
-            p['dynamic_threshold'] = min(82.0, round(cur_thresh + 3.5, 1))
+            p['dynamic_threshold'] = min(86.0, round(cur_thresh + 3.5, 1))
 
     lr = meta.get('lr', 0.0)
     if lr <= 0 or not signals_snapshot:
@@ -398,7 +557,7 @@ def record_bot_experience(bot_name: str, asset_name: str, signals_snapshot: dict
         return
 
     direction = 1.0 if trade_type == 'LONG' else -1.0
-    reward_sign = 1.0 if profit > 0 else -1.0
+    reward_sign = 1.0 if net_profit > 0 else -1.0
 
     new_weights = {}
     for k, w in weights.items():
@@ -415,45 +574,52 @@ def record_bot_experience(bot_name: str, asset_name: str, signals_snapshot: dict
 
 
 # =====================================================================
-# SAUVEGARDE ET CHARGEMENT JSONBIN
+# SAUVEGARDE ET CHARGEMENT JSONBIN (AVEC PROTECTION ANTI-RESET)
 # =====================================================================
 async def load_portfolio():
-    global paper_portfolio, human_trader, meta_state
+    global paper_portfolio, human_trader, meta_state, db_loaded_successfully
     if not JSONBIN_ID or not JSONBIN_KEY:
-        print("⚠️ Clés JSONBin manquantes dans les variables d'environnement.", flush=True)
+        print("⚠️ Clés JSONBin manquantes : mode mémoire locale uniquement.", flush=True)
+        db_loaded_successfully = True
         return
-    try:
-        r = await asyncio.wait_for(
-            asyncio.to_thread(
-                requests.get,
-                f"https://api.jsonbin.io/v3/b/{JSONBIN_ID}",
-                headers={'X-Master-Key': JSONBIN_KEY},
-                timeout=8
-            ),
-            timeout=12
-        )
-        if r.status_code == 200:
-            data = r.json().get('record', {})
-            for p_name, s in data.items():
-                if p_name in paper_portfolio and isinstance(s, dict):
-                    paper_portfolio[p_name].update(s)
-                    # S'assure que le seuil dynamique respecte le nouveau plancher V8.6 (min 60%)
-                    if paper_portfolio[p_name].get('dynamic_threshold', 0) < 60.0:
-                        paper_portfolio[p_name]['dynamic_threshold'] = float(SIGNAL_THRESHOLD)
-                    if paper_portfolio[p_name].get('custom_weights'):
-                        TRADER_PROFILES[p_name] = dict(paper_portfolio[p_name]['custom_weights'])
-            if '__human__' in data:
-                human_trader.update(data['__human__'])
-            if '__meta__' in data:
-                meta_state.update(data['__meta__'])
-            print(f"🟢 Portfolio V8.6 ({len(paper_portfolio)} bots) chargé depuis JSONBin.", flush=True)
-        else:
-            print(f"⚠️ JSONBin load HTTP {r.status_code}", flush=True)
-    except Exception as e:
-        print(f"⚠️ Erreur DB load : {e}", flush=True)
+
+    for attempt in range(1, 4):
+        try:
+            r = await asyncio.wait_for(
+                asyncio.to_thread(
+                    requests.get,
+                    f"https://api.jsonbin.io/v3/b/{JSONBIN_ID}",
+                    headers={'X-Master-Key': JSONBIN_KEY},
+                    timeout=12
+                ),
+                timeout=16
+            )
+            if r.status_code == 200:
+                data = r.json().get('record', {})
+                for p_name, s in data.items():
+                    if p_name in paper_portfolio and isinstance(s, dict):
+                        paper_portfolio[p_name].update(s)
+                        if paper_portfolio[p_name].get('dynamic_threshold', 0) < 68.0:
+                            paper_portfolio[p_name]['dynamic_threshold'] = float(SIGNAL_THRESHOLD)
+                        if paper_portfolio[p_name].get('custom_weights'):
+                            TRADER_PROFILES[p_name] = dict(paper_portfolio[p_name]['custom_weights'])
+                if '__human__' in data:
+                    human_trader.update(data['__human__'])
+                if '__meta__' in data:
+                    meta_state.update(data['__meta__'])
+                db_loaded_successfully = True
+                print(f"🟢 Portfolio V9.0 ({len(paper_portfolio)} bots) chargé avec succès (tentative {attempt}).", flush=True)
+                return
+            else:
+                print(f"⚠️ JSONBin load HTTP {r.status_code} (tentative {attempt}/3)", flush=True)
+        except Exception as e:
+            print(f"⚠️ Erreur DB load tentative {attempt}/3 : {e}", flush=True)
+        await asyncio.sleep(3)
+
+    print("🛑 ÉCHEC DU CHARGEMENT JSONBIN APRÈS 3 TENTATIVES : Sauvegarde bloquée pour ne pas écraser l'historique.", flush=True)
 
 async def save_portfolio():
-    if not JSONBIN_ID or not JSONBIN_KEY:
+    if not JSONBIN_ID or not JSONBIN_KEY or not db_loaded_successfully:
         return
     try:
         payload = dict(paper_portfolio)
@@ -465,9 +631,9 @@ async def save_portfolio():
                 f"https://api.jsonbin.io/v3/b/{JSONBIN_ID}",
                 json=payload,
                 headers={'Content-Type': 'application/json', 'X-Master-Key': JSONBIN_KEY},
-                timeout=8
+                timeout=12
             ),
-            timeout=12
+            timeout=16
         )
     except Exception as e:
         print(f"⚠️ Erreur DB save : {e}", flush=True)
@@ -505,9 +671,8 @@ def fetch_news_safe(ticker_str: str) -> list:
     if finnhub_client:
         for sym in symbols:
             try:
-                from datetime import datetime as _dt, timedelta as _td
-                _today = _dt.now().strftime('%Y-%m-%d')
-                _week  = (_dt.now() - _td(days=7)).strftime('%Y-%m-%d')
+                _today = datetime.now().strftime('%Y-%m-%d')
+                _week  = (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d')
                 news = finnhub_client.company_news(sym, _from=_week, to=_today)
                 for item in (news or [])[:4]:
                     title = (item.get('headline') or '').strip()
@@ -532,7 +697,7 @@ def fetch_news_safe(ticker_str: str) -> list:
 
 
 # =====================================================================
-# INDICATEURS ET FILTRES FINANCIERS V8.6
+# INDICATEURS ET FILTRE ANTI-FRAIS (MIN ATR FLOOR V9.0)
 # =====================================================================
 def score_rsi_retournement(rsi_val: float) -> float:
     if rsi_val <= 22: return 1.0
@@ -545,11 +710,11 @@ def score_rsi_confirmation(rsi_val: float) -> float:
     if 52 <= rsi_val <= 72:
         return (rsi_val - 50) / 22.0
     elif rsi_val > 72:
-        return 0.2
+        return 0.25
     elif 28 <= rsi_val <= 48:
         return (rsi_val - 50) / 22.0
     elif rsi_val < 28:
-        return -0.2
+        return -0.25
     return 0.0
 
 def score_stoch_retournement(stoch_val: float) -> float:
@@ -565,8 +730,8 @@ def atr_is_favorable(atr: float, prix: float, asset_name: str) -> bool:
         return False
     atr_pct = (atr / prix) * 100
     if asset_name in ('Bitcoin', 'Solana'):
-        return 0.04 <= atr_pct <= 8.0
-    return 0.02 <= atr_pct <= 5.0
+        return MIN_ATR_FLOOR_PCT <= atr_pct <= 8.0
+    return MIN_ATR_FLOOR_PCT <= atr_pct <= 5.0
 
 def compute_true_kelly_fraction(wins: int, trades: int, rr_ratio: float = 1.8) -> float:
     if trades < 8:
@@ -580,7 +745,7 @@ def compute_true_kelly_fraction(wins: int, trades: int, rr_ratio: float = 1.8) -
 
 
 # =====================================================================
-# CERVEAU QUANTITATIF V8.6 (AVEC DÉTECTION D'ANTICIPATION DE CHOC)
+# CERVEAU QUANTITATIF V9.0 (AVEC INSIDERS SEC & KELLY V7 CORRIGÉ)
 # =====================================================================
 async def analyze_asset(name, ticker):
     try:
@@ -613,7 +778,7 @@ async def analyze_asset(name, ticker):
         ema_diff_macro_pct = (m_ema50 - m_ema200) / max(1e-9, m_ema200) * 100
         macro_trend = max(-1.0, min(1.0, ema_diff_macro_pct / 1.5))
 
-        # ── 2. INDICATEURS MICRO 5M (Calibrés pour TP1/TP2 en 1h - 1h30) ──
+        # ── 2. INDICATEURS MICRO 5M ──
         delta = df_micro['Close'].diff()
         up = delta.clip(lower=0)
         down = -1 * delta.clip(upper=0)
@@ -652,25 +817,21 @@ async def analyze_asset(name, ticker):
         vol_ratio = float(last['Volume']) / max(1e-9, vol_sma20)
         whale = bool(vol_ratio > wm)
 
-        # Confirmation de bougie
         candle_range = max(1e-9, high_p - low_p)
         lower_wick_ratio = (min(open_p, prix) - low_p) / candle_range
         upper_wick_ratio = (high_p - max(open_p, prix)) / candle_range
         bullish_rebound_candle = (prix >= open_p) or (lower_wick_ratio >= 0.45)
         bearish_rebound_candle = (prix <= open_p) or (upper_wick_ratio >= 0.45)
 
-        # MACD normalisé
         macd_range = df_micro['MACD_hist'].abs().rolling(50).max().iloc[-1]
         s_macd = max(-1.0, min(1.0, float(last['MACD_hist'] / macd_range))) if macd_range > 0 else 0.0
 
-        # Position Bollinger
         bb_range = last['BBU_20_2.0'] - last['BBL_20_2.0']
         bb_pos = float((prix - last['BBL_20_2.0']) / bb_range) if bb_range > 0 else 0.5
         s_bb_retourn = max(-1.0, min(1.0, -((bb_pos - 0.5) * 2.2)))
         s_bb_confirm = max(-1.0, min(1.0, (bb_pos - 0.5) * 2.2))
 
-        # ── 3. INDICATEURS AVANCÉS & DÉTECTEUR DE MOUVEMENTS BRUSQUES (CHOCS) ──
-        # A. OBV Confirmation vs Divergence
+        # ── 3. INDICATEURS AVANCÉS & AGENT INSIDERS ──
         obv_series = (np.sign(df_micro['Close'].diff()) * df_micro['Volume']).fillna(0).cumsum()
         obv_sma20 = obv_series.rolling(20).mean()
         obv_std20 = obv_series.rolling(20).std().iloc[-1]
@@ -680,7 +841,6 @@ async def analyze_asset(name, ticker):
         obv_slope_10 = (obv_series.iloc[-1] - obv_series.iloc[-10]) / max(1e-9, obv_std20 * 2) if obv_std20 > 0 else 0.0
         s_obv_retourn = max(-1.0, min(1.0, float(obv_slope_10 - price_slope_10)))
 
-        # B. Vrai Supertrend
         hl2 = (df_micro['High'] + df_micro['Low']) / 2
         upper_band = (hl2 + 2.5 * df_micro['ATRr_14']).values
         lower_band = (hl2 - 2.5 * df_micro['ATRr_14']).values
@@ -693,7 +853,6 @@ async def analyze_asset(name, ticker):
                 st_dir = -1.0
         s_supertrend = st_dir
 
-        # C. Ichimoku
         tenkan = (df_micro['High'].rolling(9).max() + df_micro['Low'].rolling(9).min()) / 2
         kijun = (df_micro['High'].rolling(26).max() + df_micro['Low'].rolling(26).min()) / 2
         senkou_a = (tenkan + kijun) / 2
@@ -703,7 +862,6 @@ async def analyze_asset(name, ticker):
         tk_cross = 0.4 if tenkan.iloc[-1] > kijun.iloc[-1] else -0.4
         s_ichimoku = min(1.0, 0.6 + tk_cross) if prix > cloud_top else (max(-1.0, -0.6 + tk_cross) if prix < cloud_bot else tk_cross * 0.5)
 
-        # D. VWAP Session
         df_session = df_micro.iloc[-96:]
         typ_p = (df_session['High'] + df_session['Low'] + df_session['Close']) / 3
         vwap_val = float((typ_p * df_session['Volume']).sum() / max(1e-9, df_session['Volume'].sum()))
@@ -711,31 +869,27 @@ async def analyze_asset(name, ticker):
         s_vwap_confirm = max(-1.0, min(1.0, vwap_z / 2.0))
         s_vwap_retourn = max(-1.0, min(1.0, -vwap_z / 2.0))
 
-        # E. Williams %R
         w_range = max(1e-9, float(h14.iloc[-1] - l14.iloc[-1]))
         williams_r = -100 * (float(h14.iloc[-1]) - prix) / w_range
         s_williams_retourn = 1.0 if williams_r < -80 else (-1.0 if williams_r > -20 else -(williams_r + 50) / 30.0)
         s_williams_confirm = (williams_r + 50) / 50.0
 
-        # F. Signal Pullback Multi-Timeframe
         s_pullback = 0.0
         if macro_trend > 0.15 and (rsi_now < 48 or bb_pos < 0.38) and bullish_rebound_candle:
-            s_pullback = min(1.0, 0.65 + (48 - min(48, rsi_now)) / 30.0)
+            s_pullback = min(1.0, 0.70 + (48 - min(48, rsi_now)) / 25.0)
         elif macro_trend < -0.15 and (rsi_now > 52 or bb_pos > 0.62) and bearish_rebound_candle:
-            s_pullback = max(-1.0, -0.65 - (max(52, rsi_now) - 52) / 30.0)
+            s_pullback = max(-1.0, -0.70 - (max(52, rsi_now) - 52) / 25.0)
         else:
-            s_pullback = macro_trend * 0.35
+            s_pullback = macro_trend * 0.40
 
-        # G. Signal Volatility Squeeze (Compression avant explosion/chute)
         keltner_width = 3.0 * df_micro['ATRr_14']
         bb_width = df_micro['BBU_20_2.0'] - df_micro['BBL_20_2.0']
         was_squeezed = bool((bb_width.iloc[-6:-1] < keltner_width.iloc[-6:-1]).any())
         if was_squeezed and abs(s_macd) > 0.25:
             s_squeeze = 1.0 if s_macd > 0 else -1.0
         else:
-            s_squeeze = s_macd * 0.5
+            s_squeeze = s_macd * 0.55
 
-        # H. Signal Stop-Hunt / Liquidity Sweep
         prev_low_20 = float(df_micro['Low'].iloc[-21:-1].min())
         prev_high_20 = float(df_micro['High'].iloc[-21:-1].max())
         if low_p <= prev_low_20 and prix > prev_low_20 and bullish_rebound_candle:
@@ -747,9 +901,8 @@ async def analyze_asset(name, ticker):
         elif upper_wick_ratio >= 0.55 and rsi_now > 58:
             s_stophunt = -0.85
         else:
-            s_stophunt = s_bb_retourn * 0.4
+            s_stophunt = s_bb_retourn * 0.45
 
-        # I. ADX (14), Régime de Marché & DÉTECTION D'ANTICIPATION DE CHOC (Crash/Pump imminent)
         plus_dm = df_micro['High'].diff().clip(lower=0)
         minus_dm = (-df_micro['Low'].diff()).clip(lower=0)
         plus_dm = plus_dm.where(plus_dm > minus_dm, 0)
@@ -760,7 +913,6 @@ async def analyze_asset(name, ticker):
         dx = (abs(plus_di - minus_di) / (plus_di + minus_di).replace(0, 1e-9)) * 100
         adx_val = float(dx.ewm(span=14, adjust=False).mean().iloc[-1])
 
-        # Détecteur de Choc / Pré-cassure (Conserve la capacité V7 à sentir une grosse chute ou explosion !)
         shock_anticipation = (
             whale or
             was_squeezed or
@@ -769,7 +921,6 @@ async def analyze_asset(name, ticker):
             (abs(s_macd) >= 0.65 and vol_ratio >= 1.5)
         )
 
-        # Filtre de Marché Incertain : si ADX < 20 ET aucun signe de choc imminent -> UNCERTAIN
         if adx_val >= 25.0:
             market_regime = 'TREND'
         elif adx_val < 20.0 and not shock_anticipation:
@@ -777,32 +928,37 @@ async def analyze_asset(name, ticker):
         else:
             market_regime = 'RANGE'
 
-        # ── 4. SENTIMENT NEWS ──
+        # ── 4. SENTIMENT NEWS & AGENT INSIDERS SEC/WHALES ──
         n_score, n_count = 0.0, 0
         try:
             news_items = await asyncio.wait_for(asyncio.to_thread(fetch_news_safe, ticker), timeout=8)
             for ni in news_items:
                 title = ni.get('title', '')
-                if not title:
-                    continue
-                compound = analyzer.polarity_scores(title)['compound']
-                n_score += compound
-                n_count += 1
+                if title:
+                    n_score += analyzer.polarity_scores(title)['compound']
+                    n_count += 1
         except Exception:
             pass
         n_score_norm = max(-1.0, min(1.0, n_score / max(1, n_count)))
 
-        # ── 5. MACHINE LEARNING V8.6 ──
+        try:
+            s_insider, insider_details = await asyncio.wait_for(
+                asyncio.to_thread(insider_engine.analyze_insiders, name, binance), timeout=10
+            )
+        except Exception:
+            s_insider, insider_details = 0.0, {}
+
+        # ── 5. MACHINE LEARNING V9.0 ──
         if ml_engine.needs_retrain(name):
             try:
                 await asyncio.to_thread(ml_engine.train, name, df_micro)
-            except Exception as ml_err:
-                print(f"⚠️ ML retrain {name}: {ml_err}")
+            except Exception:
+                pass
 
         ml_features = ml_engine.extract_latest_feature_dict(df_micro)
         s_ml = ml_engine.predict(name, ml_features)
 
-        # ── 6. VECTEURS DE SIGNAUX (CONFIRMATION vs RETOURNEMENT) ──
+        # ── 6. VECTEURS DE SIGNAUX ──
         sig_confirm = {
             'ema': macro_trend,
             'rsi': score_rsi_confirmation(rsi_now),
@@ -818,28 +974,30 @@ async def analyze_asset(name, ticker):
             'pullback': s_pullback,
             'squeeze': s_squeeze,
             'stophunt': s_stophunt,
+            'insider': s_insider,
             'ml': s_ml
         }
 
         sig_retourn = {
-            'ema': -macro_trend * 0.4,
+            'ema': -macro_trend * 0.35,
             'rsi': score_rsi_retournement(rsi_now),
             'stoch': score_stoch_retournement(float(last['STOCHk_14_3_3'])),
-            'macd': -s_macd * 0.4,
+            'macd': -s_macd * 0.35,
             'bb': s_bb_retourn,
             'news': n_score_norm,
             'obv': s_obv_retourn,
-            'supertrend': -s_supertrend * 0.4,
-            'ichimoku': -s_ichimoku * 0.4,
+            'supertrend': -s_supertrend * 0.35,
+            'ichimoku': -s_ichimoku * 0.35,
             'vwap': s_vwap_retourn,
             'williams': s_williams_retourn,
             'pullback': s_pullback,
             'squeeze': s_squeeze,
             'stophunt': s_stophunt,
+            'insider': s_insider,
             'ml': s_ml
         }
 
-        # ── 7. PASSE 1 : SCORES DES BOTS + FILTRE DE CONTRADICTION SOUPLE ──
+        # ── 7. PASSE 1 : SCORES DES BOTS (AVEC KELLY_V7 DÉBLOQUÉ) ──
         scores = {}
         bot_snapshots = {}
 
@@ -864,49 +1022,45 @@ async def analyze_asset(name, ticker):
             if mode == 'CAMELEON':
                 active_mode = 'CONFIRM' if adx_val >= 25.0 else 'RETOURN'
 
-            # Cas particulier pour Kelly_Optimizer_V7_Confirm : utilise la lecture RSI/BB originale V7 pour anticiper les chutes !
             if n_bot == "Kelly_Optimizer_V7_Confirm":
+                rsi_v7 = score_rsi_retournement(rsi_now) if abs(score_rsi_retournement(rsi_now)) >= 0.6 else score_rsi_confirmation(rsi_now)
+                bb_v7 = s_bb_retourn if abs(s_bb_retourn) >= 0.7 else s_bb_confirm
+                stoch_v7 = score_stoch_retournement(float(last['STOCHk_14_3_3'])) if abs(rsi_v7) >= 0.6 else score_stoch_confirmation(float(last['STOCHk_14_3_3']))
                 b_v7 = (
                     macro_trend * weights['ema']
-                    + score_rsi_retournement(rsi_now) * weights['rsi']
-                    + score_stoch_retournement(float(last['STOCHk_14_3_3'])) * weights['stoch']
+                    + rsi_v7 * weights['rsi']
+                    + stoch_v7 * weights['stoch']
                     + s_macd * weights['macd']
-                    + s_bb_retourn * weights['bb']
+                    + bb_v7 * weights['bb']
                     + n_score_norm * weights['news']
-                )
+                ) * 1.15
                 raw_score = max(-100.0, min(100.0, b_v7 * 100.0))
-                bot_snapshots[n_bot] = {'ema': macro_trend, 'rsi': score_rsi_retournement(rsi_now), 'macd': s_macd}
+                bot_snapshots[n_bot] = {'ema': macro_trend, 'rsi': rsi_v7, 'macd': s_macd}
             else:
                 vec = sig_confirm if active_mode == 'CONFIRM' else sig_retourn
                 b = sum(vec.get(k, 0.0) * w for k, w in weights.items())
                 raw_score = max(-100.0, min(100.0, b * 100.0))
                 bot_snapshots[n_bot] = {k: vec.get(k, 0.0) for k in weights.keys()}
 
-            # A. FILTRE ÉLIMINATOIRE DE CONTRADICTION (Mais laisse passer les chocs/chutes soudaines !)
             if active_mode == 'CONFIRM' and not shock_anticipation:
-                # Si le bot veut acheter mais que le MACD 5m ET le volume OBV plongent tous les deux -> Contradiction !
                 if raw_score > 0 and s_macd < -0.20 and s_obv_confirm < -0.20:
                     raw_score *= 0.55
-                # Si le bot veut shorter mais que le MACD 5m ET le volume OBV explosent à la hausse -> Contradiction !
                 elif raw_score < 0 and s_macd > 0.20 and s_obv_confirm > 0.20:
                     raw_score *= 0.55
 
-            # B. FILTRE RETOURNEMENT : exige soit une bougie de rejet, soit une divergence/choc fort
             if active_mode == 'RETOURN':
                 if raw_score > 0 and not (bullish_rebound_candle or shock_anticipation):
                     raw_score *= 0.70
                 elif raw_score < 0 and not (bearish_rebound_candle or shock_anticipation):
                     raw_score *= 0.70
 
-            # C. FILTRE MARCHÉ INCERTAIN (ADX < 20 sans catalyseur) : pénalité de prudence
-            if market_regime == 'UNCERTAIN' and abs(raw_score) < 75.0:
+            if market_regime == 'UNCERTAIN' and abs(raw_score) < 76.0:
                 raw_score *= 0.80
 
             scores[n_bot] = raw_score
 
-        # ── 8. PASSE 2 : MÉTA-BOTS (ESSAIM, CORRÉLATION, FADE THE BOTTOM) ──
+        # ── 8. PASSE 2 : MÉTA-BOTS ──
         incubation_elapsed = (time.time() - meta_state.get('experiment_start_time', time.time())) >= (INCUBATION_DAYS * 86400)
-
         sorted_by_cap = sorted(paper_portfolio.items(), key=lambda x: x[1]['capital'], reverse=True)
         top10_bots = [n for n, _ in sorted_by_cap[:10]]
         top5_bots = [n for n, _ in sorted_by_cap[:5]]
@@ -919,7 +1073,7 @@ async def analyze_asset(name, ticker):
             for b_name in bot_list:
                 pos_b = paper_portfolio[b_name]['positions'].get(name)
                 if pos_b:
-                    vals.append(80.0 if pos_b['type'] == 'LONG' else -80.0)
+                    vals.append(82.0 if pos_b['type'] == 'LONG' else -82.0)
                 elif b_name in scores:
                     vals.append(scores[b_name])
             return sum(vals) / len(vals) if vals else 0.0
@@ -989,6 +1143,8 @@ async def analyze_asset(name, ticker):
             'atr_pct': (atr / prix * 100) if prix > 0 else 0.0,
             'adx': adx_val,
             'ml_score': s_ml,
+            'insider_score': s_insider,
+            'insider_details': insider_details,
             'market_regime': market_regime,
             'shock_anticipation': shock_anticipation
         }
@@ -1001,7 +1157,7 @@ async def analyze_asset(name, ticker):
 
 
 # =====================================================================
-# TRAILING STOP DYNAMIQUE V8.6
+# TRAILING STOP DYNAMIQUE V9.0
 # =====================================================================
 def compute_trailing_stop(pos: dict, prix: float, atr: float) -> float:
     entry = pos['price']
@@ -1020,16 +1176,15 @@ def compute_trailing_stop(pos: dict, prix: float, atr: float) -> float:
 
 
 # =====================================================================
-# BOUCLE DE SCAN DES MARCHÉS V8.6 (SCAN TOUTES LES 10 MINUTES !)
+# BOUCLE DE SCAN DES MARCHÉS V9.0 (SCAN 10M | SEUIL 71% | 1 POS MAX)
 # =====================================================================
 @tasks.loop(seconds=60)
 async def market_scanner():
     await bot.wait_until_ready()
     now = datetime.now()
-    # SCAN CADENCÉ À 10 MINUTES (00, 10, 20, 30, 40, 50)
     if now.minute % 10 != 0:
         return
-    print(f"\n[{now.strftime('%H:%M:%S')}] ⚙️ Scan Symbiosis V8.6 (Cycle 10m | Seuil 65%) en cours...")
+    print(f"\n[{now.strftime('%H:%M:%S')}] ⚙️ Scan Symbiosis V9.0 (Cycle 10m | Seuil 71% | Max 1 Pos) en cours...")
     try:
         await asyncio.wait_for(_scan_inner(), timeout=180)
     except asyncio.TimeoutError:
@@ -1047,7 +1202,6 @@ async def _scan_inner():
 
     modified = False
 
-    # ── 1. VÉRIFICATION DE L'OUVERTURE DE LA CHASSE (APRÈS 14 JOURS D'INCUBATION) ──
     elapsed_days = (time.time() - meta_state.get('experiment_start_time', time.time())) / 86400
     if elapsed_days >= INCUBATION_DAYS and not meta_state.get('hunt_opened_alert_sent', False):
         meta_state['hunt_opened_alert_sent'] = True
@@ -1071,7 +1225,7 @@ async def _scan_inner():
 
         try:
             scores, n_score, whale, prix, atr, raw, bot_snapshots = await asyncio.wait_for(
-                analyze_asset(name, ticker), timeout=35
+                analyze_asset(name, ticker), timeout=40
             )
         except Exception as ae:
             print(f"⚠️ analyze_asset({name}) erreur/timeout : {ae}")
@@ -1088,12 +1242,11 @@ async def _scan_inner():
             p = paper_portfolio[n_bot]
             pos = p['positions'].get(name)
 
-            # ── A. GESTION DES POSITIONS OUVERTES (TP1 50% + BREAK-EVEN, VENDREDI, TP FINAL, SL) ──
+            # ── A. GESTION DES POSITIONS OUVERTES ──
             if pos:
                 pos_atr = pos.get('atr', atr)
                 profit_atr = ((prix - pos['price']) / pos_atr) if pos['type'] == 'LONG' else ((pos['price'] - prix) / pos_atr)
 
-                # 1. PROTECTION ANTI-GAP DU VENDREDI SOIR (21h00-21h59 UTC sur Futures)
                 friday_exit = False
                 if friday_shield_active:
                     age_hours = (time.time() - pos['open_time']) / 3600
@@ -1107,7 +1260,6 @@ async def _scan_inner():
                             pos['sl'] = min(pos['sl'], pos['price'] - be_offset)
                         modified = True
 
-                # 2. PRISE DE PROFIT PARTIELLE TP1 (50% à +1.8 ATR, atteint en ~25-35 min) + BREAK-EVEN
                 if not friday_exit and not pos.get('tp1_hit', False) and profit_atr >= 1.8:
                     days_tp1 = (time.time() - pos['open_time']) / 86400
                     diff_pct_tp1 = (prix - pos['price']) / pos['price'] if pos['type'] == 'LONG' else (pos['price'] - prix) / pos['price']
@@ -1123,16 +1275,16 @@ async def _scan_inner():
                     pos['notional'] = half_notional
                     pos['tp1_hit'] = True
                     pos['realized_tp1'] = net_tp1
+                    pos['gross_tp1'] = gross_tp1
                     pos['fees_tp1'] = fees_tp1
 
-                    be_buffer = pos['price'] * (COUT_PAR_LEG * 2.2)
+                    be_buffer = pos['price'] * (COUT_PAR_LEG * 2.4)
                     if pos['type'] == 'LONG':
                         pos['sl'] = max(pos['sl'], pos['price'] + be_buffer)
                     else:
                         pos['sl'] = min(pos['sl'], pos['price'] - be_buffer)
                     modified = True
 
-                # 3. MISE À JOUR DU TRAILING STOP & VÉRIFICATION DE CLÔTURE TOTALE
                 pos['sl'] = compute_trailing_stop(pos, prix, atr)
 
                 hit_tp = (pos['type'] == 'LONG' and prix >= pos['tp']) or \
@@ -1140,11 +1292,12 @@ async def _scan_inner():
                 hit_sl = (pos['type'] == 'LONG' and prix <= pos['sl']) or \
                          (pos['type'] == 'SHORT' and prix >= pos['sl'])
 
-                extreme_reversal = (score <= -80.0 and pos['type'] == 'LONG') or \
-                                   (score >= 80.0 and pos['type'] == 'SHORT')
+                extreme_reversal = (score <= -82.0 and pos['type'] == 'LONG') or \
+                                   (score >= 82.0 and pos['type'] == 'SHORT')
 
                 if hit_tp or hit_sl or friday_exit or extreme_reversal:
-                    days = (time.time() - pos['open_time']) / 86400
+                    duration_min = (time.time() - pos['open_time']) / 60.0
+                    days = duration_min / 1440.0
                     price_diff_pct = (prix - pos['price']) / pos['price'] if pos['type'] == 'LONG' else (pos['price'] - prix) / pos['price']
 
                     rem_notional = pos.get('notional', pos['margin'] * levier)
@@ -1161,16 +1314,34 @@ async def _scan_inner():
                     p['trades'] += 1
                     p['total_fees'] = p.get('total_fees', 0.0) + frais_rem
 
-                    total_trade_profit = profit_rem + pos.get('realized_tp1', 0.0)
+                    total_trade_gross = gross_pnl + pos.get('gross_tp1', 0.0)
                     total_trade_fees = frais_rem + pos.get('fees_tp1', 0.0)
+                    total_trade_profit = profit_rem + pos.get('realized_tp1', 0.0)
                     initial_notional = rem_notional * 2 if pos.get('tp1_hit') else rem_notional
 
                     if total_trade_profit > 0:
                         p['wins'] += 1
 
+                    if friday_exit:
+                        reason_key = 'friday'
+                        reason_str = "🛡️ Protection Vendredi Soir (Anti-Gap)"
+                    elif hit_tp:
+                        reason_key = 'tp2'
+                        reason_str = "🎯 TP2 Final atteint"
+                    elif hit_sl and pos.get('tp1_hit'):
+                        reason_key = 'tp1_be'
+                        reason_str = "🛡️ Stop Break-Even après TP1 (+1.8 ATR encaissé)"
+                    elif hit_sl:
+                        reason_key = 'sl'
+                        reason_str = "🛑 SL touché"
+                    else:
+                        reason_key = 'reversal'
+                        reason_str = "🔄 Retournement extrême"
+
                     record_bot_experience(
                         n_bot, name, pos.get('signals_snapshot', {}),
-                        pos['type'], total_trade_profit, is_sl=(hit_sl and total_trade_profit < 0)
+                        pos['type'], total_trade_gross, total_trade_fees,
+                        total_trade_profit, reason_key, duration_min
                     )
 
                     del p['positions'][name]
@@ -1179,40 +1350,29 @@ async def _scan_inner():
                     if n_bot in top_10_names:
                         rank_b = top_10_names.index(n_bot) + 1
                         emoji_pf = "🟢" if total_trade_profit > 0 else "🔴"
-                        if friday_exit:
-                            reason_str = "🛡️ Protection Vendredi Soir (Anti-Gap)"
-                        elif hit_tp:
-                            reason_str = "🎯 TP Final atteint"
-                        elif hit_sl and pos.get('tp1_hit'):
-                            reason_str = "🛡️ Stop Break-Even après TP1 (+1.8 ATR encaissé)"
-                        elif hit_sl:
-                            reason_str = "🛑 SL touché"
-                        else:
-                            reason_str = "🔄 Retournement extrême"
-
                         await channel.send(
                             content=(
                                 f"@everyone {emoji_pf} 💰 **[#{rank_b} TOP 10] {n_bot}** ferme **{name}** ({reason_str})\n"
-                                f"> **P&L Net Total : {total_trade_profit:+.2f}$** | Capital bot : **{p['capital']:.2f}$** "
-                                f"(WR: {p['wins']}/{p['trades']})\n"
-                                f"> 🧾 *Valeur initiale trade : {initial_notional:,.0f}$ | Frais totaux payés : **-{total_trade_fees:.2f}$***"
+                                f"> **P&L Net : {total_trade_profit:+.2f}$** *(Brut: {total_trade_gross:+.2f}$ | Frais: -{total_trade_fees:.2f}$)* | "
+                                f"Capital : **{p['capital']:.2f}$** (WR: {p['wins']}/{p['trades']})\n"
+                                f"> ⏱️ *Durée : {duration_min:.0f} min | Notionnel initial : {initial_notional:,.0f}$*"
                             )
                         )
 
-            # ── B. OUVERTURE DE POSITION (SEUIL 65% + MAX 2 POSITIONS + ANTICIPATION CHOC) ──
+            # ── B. OUVERTURE DE POSITION (SEUIL 71% + MAX 1 POSITION + ANTI-CHURN) ──
             elif not pos and atr_ok:
-                # Limite réduite à 2 positions max par bot pour éviter la dispersion
-                if len(p['positions']) >= 2:
+                if len(p['positions']) >= MAX_POSITIONS_PER_BOT:
                     continue
 
                 if not can_open_new_trade(name, n_bot):
                     continue
 
-                cooldown_until = p.get('cooldowns', {}).get(name, 0)
-                if time.time() < cooldown_until:
+                now_ts = time.time()
+                cd_map = p.get('cooldowns', {})
+                if now_ts < cd_map.get(name, 0) or now_ts < cd_map.get('__GLOBAL__', 0):
                     continue
 
-                bot_threshold = max(60.0, p.get('dynamic_threshold', float(SIGNAL_THRESHOLD)))
+                bot_threshold = max(68.0, p.get('dynamic_threshold', float(SIGNAL_THRESHOLD)))
                 if abs(score) < bot_threshold:
                     continue
 
@@ -1221,8 +1381,8 @@ async def _scan_inner():
                 specialist_mult = 1.0
                 if meta.get('special') == 'SPECIALIST' and ast_stat['trades'] >= 4:
                     ast_wr = ast_stat['wins'] / ast_stat['trades']
-                    if ast_wr < 0.35 and ast_stat['pnl'] < 0:
-                        if abs(score) < 78.0:
+                    if ast_wr < 0.38 and ast_stat['pnl'] < 0:
+                        if abs(score) < 82.0:
                             continue
                         specialist_mult = 0.50
                     elif ast_wr >= 0.55 and ast_stat['pnl'] > 0:
@@ -1238,19 +1398,12 @@ async def _scan_inner():
                     m_target = base_capital * MARGIN_PER_TRADE * specialist_mult
 
                 type_p = 'LONG' if score >= bot_threshold else 'SHORT'
-                for g_assets in CORREL_GROUPS.values():
-                    if name in g_assets:
-                        if any(oa != name and opos['type'] == type_p and oa in g_assets for oa, opos in p['positions'].items()):
-                            m_target *= 0.70
-                        break
-
                 notional_value = m_target * levier
                 frais_aller_retour_est = notional_value * (COUT_PAR_LEG * 2)
 
-                # Distances calibrées sur l'ATR 5m pour un dénouement en 1h - 1h30 :
                 sl_distance = atr * 2.0
-                tp1_distance = atr * 1.8  # Atteint en ~25-35 min -> Encaisse 50% + Break-Even
-                tp2_distance = atr * 3.8  # Atteint en ~1h00-1h30 -> Clôture finale
+                tp1_distance = atr * 1.8
+                tp2_distance = atr * 3.8
 
                 p['positions'][name] = {
                     'type': type_p,
@@ -1262,6 +1415,7 @@ async def _scan_inner():
                     'tp': prix + tp2_distance if type_p == 'LONG' else prix - tp2_distance,
                     'tp1_hit': False,
                     'realized_tp1': 0.0,
+                    'gross_tp1': 0.0,
                     'fees_tp1': 0.0,
                     'open_time': time.time(),
                     'atr': atr,
@@ -1365,11 +1519,6 @@ async def _scan_inner():
             if dd > human_trader['max_drawdown']:
                 human_trader['max_drawdown'] = dd
 
-            human_trader['trade_history'].append({
-                'asset': asset_name, 'type': hpos['type'], 'entry': hpos['price'],
-                'exit': hprix, 'profit': profit, 'fees': frais, 'reason': 'TP' if hit_tp else 'SL',
-                'closed_at': time.time(), 'duration_h': days * 24
-            })
             del human_trader['positions'][asset_name]
             modified = True
             reason = "🎯 TP atteint" if hit_tp else "🛑 SL déclenché"
@@ -1383,17 +1532,19 @@ async def _scan_inner():
 
     if modified:
         await save_portfolio()
-        print("💾 Portefeuille Symbiosis V8.6 sauvegardé.")
+        print("💾 Portefeuille Symbiosis V9.0 sauvegardé.")
 
 
 # =====================================================================
-# COMMANDES DISCORD V8.6 (AVEC !sniper INCLUS)
+# COMMANDES DISCORD V9.0 (AVEC !audit, !insiders et !sniper)
 # =====================================================================
 @bot.command()
 async def help(ctx):
-    e = discord.Embed(title="📚 Commandes Symbiosis V8.6 (Scan 10m | Seuil 65%)", color=0x9b59b6)
-    e.add_field(name="🎯 Trading, Chasse & Classement", inline=False, value=(
+    e = discord.Embed(title="📚 Commandes Symbiosis V9.0 (Seuil 71% | Insiders | Audit)", color=0x9b59b6)
+    e.add_field(name="🎯 Trading, Chasse & Audit", inline=False, value=(
         "`!sniper` : Radar interactif des 6 actifs\n"
+        "`!insiders` : Scrutation des délits d'initiés légaux (SEC Form 4 + Whales)\n"
+        "`!audit` : **Génère le fichier `.txt` complet de diagnostic pour analyse IA**\n"
         "`!portfolio` : Top 10 bots actuels\n"
         "`!lb` : Classement général paginé (Toi + 100 bots)\n"
         "`!chasse` : État de l'incubation (14j) et des Méta-Bots\n"
@@ -1402,7 +1553,7 @@ async def help(ctx):
     e.add_field(name="🧠 IA, RL & Statistiques", inline=False, value=(
         "`!ml` : Statut des modèles GradientBoosting\n"
         "`!rl` : Poids appris et seuils dynamiques des bots RL\n"
-        "`!metrics` : Performance par famille\n"
+        "`!metrics` : Performance par famille (Brut vs Frais vs Net)\n"
         "`!marches` : État des marchés et du Bouclier Vendredi Soir\n"
         "`!couts` : Analyse des leviers et frais par actif\n"
         "`!resume` : Résumé exécutif du laboratoire"
@@ -1414,9 +1565,151 @@ async def help(ctx):
     await ctx.send(embed=e)
 
 
+@bot.command(aliases=['export', 'diag'])
+async def audit(ctx):
+    """Génère un fichier .txt ultra-complet pour diagnostiquer l'écosystème."""
+    msg = await ctx.send("📊 Génération du rapport d'audit quantitatif `symbiosis_audit_v9.txt` en cours...")
+
+    all_bots = list(paper_portfolio.items())
+    tc = sum(d['capital'] for _, d in all_bots)
+    ti = sum(d['initial_capital'] for _, d in all_bots)
+    tt = sum(d['trades'] for _, d in all_bots)
+    tw = sum(d['wins'] for _, d in all_bots)
+    tf = sum(d.get('total_fees', 0.0) for _, d in all_bots)
+    net_total = tc - ti
+    gross_total = net_total + tf
+    wr_global = (tw / tt * 100) if tt > 0 else 0.0
+
+    tot_reasons = {'tp1_be': 0, 'tp2': 0, 'sl': 0, 'friday': 0, 'reversal': 0}
+    all_win_dur, all_loss_dur = [], []
+    for _, d in all_bots:
+        for k, v in d.get('exit_reasons', {}).items():
+            tot_reasons[k] = tot_reasons.get(k, 0) + v
+        all_win_dur.extend(d.get('win_durations_min', []))
+        all_loss_dur.extend(d.get('loss_durations_min', []))
+
+    avg_win_m = sum(all_win_dur) / len(all_win_dur) if all_win_dur else 0.0
+    avg_loss_m = sum(all_loss_dur) / len(all_loss_dur) if all_loss_dur else 0.0
+
+    lines = []
+    lines.append("================================================================================")
+    lines.append(f"🧬 SYMBIOSIS ALGORITHM TRADING V9.0 — RAPPORT D'AUDIT COMPLET")
+    lines.append(f"Date UTC : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} | Seuil Base : {SIGNAL_THRESHOLD}% | Max Pos/Bot : {MAX_POSITIONS_PER_BOT}")
+    lines.append("================================================================================\n")
+
+    lines.append("1. BILAN FINANCIER GLOBAL (100 BOTS)")
+    lines.append("--------------------------------------------------------------------------------")
+    lines.append(f"Capital Initial Total : {ti:,.2f} $")
+    lines.append(f"Capital Actuel (AUM)  : {tc:,.2f} $ ({net_total / ti * 100:+.2f}%)")
+    lines.append(f"P&L BRUT (Avant Frais): {gross_total:+,.2f} $")
+    lines.append(f"FRAIS TOTAUX PAYES    : -{tf:,.2f} $")
+    lines.append(f"P&L NET FINAL         : {net_total:+,.2f} $")
+    lines.append(f"Total Trades          : {tt} | Victoires : {tw} | Winrate Global : {wr_global:.2f}%")
+    lines.append(f"Bots > 300$ (Positifs): {sum(1 for _, d in all_bots if d['capital'] > 300.0)} / 100")
+    lines.append(f"Bots Gagnants en BRUT : {sum(1 for _, d in all_bots if (d['capital'] - 300.0 + d.get('total_fees', 0.0)) > 0)} / 100")
+    lines.append(f"Duree Moyenne Gain    : {avg_win_m:.1f} min | Duree Moyenne Perte : {avg_loss_m:.1f} min\n")
+
+    lines.append("2. REPARTITION DES MOTIFS DE CLOTURE")
+    lines.append("--------------------------------------------------------------------------------")
+    tot_r_sum = max(1, sum(tot_reasons.values()))
+    lines.append(f"- TP1 encaisse + Sortie Break-Even : {tot_reasons['tp1_be']} ({tot_reasons['tp1_be']/tot_r_sum*100:.1f}%)")
+    lines.append(f"- TP2 Final atteint (+3.8 ATR)     : {tot_reasons['tp2']} ({tot_reasons['tp2']/tot_r_sum*100:.1f}%)")
+    lines.append(f"- Stop-Loss direct (-2.0 ATR)      : {tot_reasons['sl']} ({tot_reasons['sl']/tot_r_sum*100:.1f}%)")
+    lines.append(f"- Protection Vendredi Soir         : {tot_reasons['friday']} ({tot_reasons['friday']/tot_r_sum*100:.1f}%)")
+    lines.append(f"- Retournement extreme (>=82%)     : {tot_reasons['reversal']} ({tot_reasons['reversal']/tot_r_sum*100:.1f}%)\n")
+
+    lines.append("3. PERFORMANCE PAR ACTIF (MARCHES)")
+    lines.append("--------------------------------------------------------------------------------")
+    lines.append(f"{'Actif':<12} | {'Trades':>6} | {'WR %':>6} | {'PnL Brut':>11} | {'Frais':>10} | {'PnL Net':>11}")
+    lines.append("-" * 68)
+    g_audit = meta_state.get('global_asset_audit', {})
+    for ast_name in ASSETS.keys():
+        st = g_audit.get(ast_name, {'trades': 0, 'wins': 0, 'gross_pnl': 0.0, 'fees': 0.0, 'net_pnl': 0.0})
+        t_c = st['trades']
+        w_r = (st['wins'] / t_c * 100) if t_c > 0 else 0.0
+        lines.append(f"{ast_name:<12} | {t_c:>6} | {w_r:>5.1f}% | {st['gross_pnl']:>+10.2f}$ | -{st['fees']:>8.2f}$ | {st['net_pnl']:>+10.2f}$")
+    lines.append("\n")
+
+    lines.append("4. PERFORMANCE PAR FAMILLE DE BOTS")
+    lines.append("--------------------------------------------------------------------------------")
+    from collections import defaultdict
+    fams = defaultdict(list)
+    for n in paper_portfolio:
+        fams[BOT_META.get(n, {}).get("famille", "Autre")].append(n)
+    lines.append(f"{'Famille':<20} | {'Bots':>4} | {'Trades':>6} | {'WR %':>6} | {'PnL Brut':>11} | {'Frais':>10} | {'PnL Net':>11}")
+    lines.append("-" * 80)
+    for fam, noms in fams.items():
+        f_net = sum(paper_portfolio[n]['capital'] - 300.0 for n in noms)
+        f_fees = sum(paper_portfolio[n].get('total_fees', 0.0) for n in noms)
+        f_gross = f_net + f_fees
+        f_tr = sum(paper_portfolio[n]['trades'] for n in noms)
+        f_wi = sum(paper_portfolio[n]['wins'] for n in noms)
+        f_wr = (f_wi / f_tr * 100) if f_tr > 0 else 0.0
+        lines.append(f"{fam:<20} | {len(noms):>4} | {f_tr:>6} | {f_wr:>5.1f}% | {f_gross:>+10.2f}$ | -{f_fees:>8.2f}$ | {f_net:>+10.2f}$")
+    lines.append("\n")
+
+    lines.append("5. TABLEAU COMPLET DES 100 BOTS (FORMAT CSV POUR COPIER/COLLER)")
+    lines.append("--------------------------------------------------------------------------------")
+    lines.append("Rang;Bot;Famille;Capital;PnL_Net;PnL_Brut;Frais;Trades;Wins;WR_Pct;MaxDD_Pct;Seuil_Actuel;TP1_BE;TP2;SL")
+    sorted_all = sorted(all_bots, key=lambda x: x[1]['capital'], reverse=True)
+    for rk, (b_name, d) in enumerate(sorted_all, 1):
+        fam = BOT_META.get(b_name, {}).get("famille", "Bot")
+        cap = d['capital']
+        net_p = cap - d['initial_capital']
+        fees_p = d.get('total_fees', 0.0)
+        gross_p = net_p + fees_p
+        tr_c = d['trades']
+        wi_c = d['wins']
+        wr_p = (wi_c / tr_c * 100) if tr_c > 0 else 0.0
+        mdd = d.get('max_drawdown', 0.0)
+        thr = d.get('dynamic_threshold', SIGNAL_THRESHOLD)
+        ex_r = d.get('exit_reasons', {})
+        lines.append(
+            f"{rk};{b_name};{fam};{cap:.2f};{net_p:+.2f};{gross_p:+.2f};-{fees_p:.2f};"
+            f"{tr_c};{wi_c};{wr_p:.1f};{mdd:.1f};{thr:.1f};"
+            f"{ex_r.get('tp1_be',0)};{ex_r.get('tp2',0)};{ex_r.get('sl',0)}"
+        )
+
+    report_text = "\n".join(lines)
+    buffer = io.BytesIO(report_text.encode('utf-8'))
+    file_discord = discord.File(fp=buffer, filename="symbiosis_audit_v9.txt")
+    await msg.delete()
+    await ctx.send(
+        content="📁 **Voici le rapport d'audit complet `symbiosis_audit_v9.txt`** (tu peux le glisser directement dans notre conversation pour analyse) :",
+        file=file_discord
+    )
+
+
+@bot.command()
+async def insiders(ctx):
+    """Affiche le rapport de l'Agent Web Insiders (SEC Form 4 + MSPR + Whale Orderbook)."""
+    msg = await ctx.send("🕵️‍♂️ Scrutation des déclarations SEC Form 4 et des carnets d'ordres en cours...")
+    e = discord.Embed(
+        title="🕵️‍♂️ Radar Initiés & Baleines (SEC Form 4 + Orderbook)",
+        description="Analyse des achats/ventes des dirigeants (`Code P` vs `Code S`) sur 30 jours et déséquilibre carnet :",
+        color=0x1abc9c
+    )
+    for asset_name in ASSETS.keys():
+        score, det = await asyncio.to_thread(insider_engine.analyze_insiders, asset_name, binance)
+        sc_pct = score * 100
+        icon = "🟢 Accumulation" if sc_pct >= 15 else ("🔴 Distribution" if sc_pct <= -15 else "⚪ Neutre")
+        notables = "\n".join(f"• *{t}*" for t in det.get('notable_trades', [])) or "• *Aucune transaction > 100k$ récente*"
+        ob_str = f" | Carnet Whale : `{det.get('ob_imbalance_pct', 0):+.1f}%`" if asset_name in ('Bitcoin', 'Solana') else ""
+        e.add_field(
+            name=f"{asset_name} — {icon} ({sc_pct:+.0f}%)",
+            value=(
+                f"💵 Achats (`Code P`) : **{det.get('buy_usd', 0):,.0f}$** ({det.get('buyers_count', 0)} dirigeants)\n"
+                f"💸 Ventes (`Code S`) : **{det.get('sell_usd', 0):,.0f}$** ({det.get('sellers_count', 0)} dirigeants)\n"
+                f"📊 Indice MSPR : `{det.get('mspr_avg', 0):+.1f}`{ob_str}\n"
+                f"{notables}"
+            ),
+            inline=False
+        )
+    await msg.edit(content=None, embed=e)
+
+
 @bot.command()
 async def sniper(ctx):
-    """Terminal interactif V8.6 avec boutons par actif et scan global."""
     class DashboardView(discord.ui.View):
         def __init__(self):
             super().__init__(timeout=None)
@@ -1433,34 +1726,35 @@ async def sniper(ctx):
             avg_retourn = sum(scores.get(n, 0) for n, m in BOT_META.items() if m['famille'] == 'Retournement') / 18
             sc_v7 = scores.get("Kelly_Optimizer_V7_Confirm", avg_confirm)
             ml_sc = raw.get('ml_score', 0) * 100
+            ins_sc = raw.get('insider_score', 0) * 100
 
-            color = 0x2ecc71 if sc_v7 >= 30 else (0xe74c3c if sc_v7 <= -30 else 0xf1c40f)
+            color = 0x2ecc71 if sc_v7 >= 35 else (0xe74c3c if sc_v7 <= -35 else 0xf1c40f)
             action = "ACHAT 🟢" if sc_v7 >= SIGNAL_THRESHOLD else ("VENTE 🔴" if sc_v7 <= -SIGNAL_THRESHOLD else "ATTENTE / NEUTRE 🟡")
 
             market_status = "🟢 Ouvert" if is_market_open(asset_name) else "🔴 Fermé"
             can_enter = "✅ Autorisées" if can_open_new_trade(asset_name, "Standard") else "🛡️ Bloquées (Protection Week-end)"
             atr_pct = raw.get('atr_pct', 0)
+            atr_ok = atr_is_favorable(atr, prix, asset_name)
             adx_val = raw.get('adx', 0)
             regime = raw.get('market_regime', 'RANGE')
-            shock_str = "⚡ **OUI (Mouvement brusque détecté)**" if raw.get('shock_anticipation') else "Calme"
+            shock_str = "⚡ **OUI (Choc détecté)**" if raw.get('shock_anticipation') else "Calme"
 
             embed = discord.Embed(
-                title=f"🎯 Radar Sniper V8.6 : {asset_name}",
+                title=f"🎯 Radar Sniper V9.0 : {asset_name}",
                 description=(
-                    f"Prix : **{prix:,.2f} $** | ATR 5m : **{atr:.2f} $** ({atr_pct:.2f}%)\n"
+                    f"Prix : **{prix:,.2f} $** | ATR 5m : **{atr:.2f} $** ({atr_pct:.2f}% — {'✅ OK' if atr_ok else '⚠️ Trop faible'})\n"
                     f"Marché : {market_status} | Entrées : {can_enter}\n"
                     f"Régime ADX ({adx_val:.1f}) : **`{regime}`** | Anticipation Choc : {shock_str}"
                 ),
                 color=color
             )
             embed.add_field(
-                name="⚖️ Champion V7 & Consensus (Seuil d'entrée : 65%)",
+                name=f"⚖️ Signaux Directeurs (Seuil d'entrée V9.0 : {SIGNAL_THRESHOLD}%)",
                 value=(
                     f"Kelly_Optimizer_V7 : **{action}** ({sc_v7:+.0f}%)\n"
                     f"`{create_pb(sc_v7, -100, 100, 12)}`\n"
-                    f"• Famille Confirmation : **{avg_confirm:+.0f}%**\n"
-                    f"• Famille Retournement : **{avg_retourn:+.0f}%**\n"
-                    f"• Prédiction IA (ML) : **{ml_sc:+.0f}%**"
+                    f"• Famille Confirmation : **{avg_confirm:+.0f}%** | Retournement : **{avg_retourn:+.0f}%**\n"
+                    f"• Prédiction IA (ML) : **{ml_sc:+.0f}%** | Score Insiders SEC : **{ins_sc:+.0f}%**"
                 ),
                 inline=False
             )
@@ -1477,33 +1771,25 @@ async def sniper(ctx):
                 ),
                 inline=False
             )
-            embed.add_field(
-                name="📰 Contexte & Flux",
-                value=(
-                    f"**Sentiment News :** {'Positif 🟩' if news_score > 0.1 else ('Négatif 🟥' if news_score < -0.1 else 'Neutre ⬜')} ({news_score:+.2f})\n"
-                    f"**Volume :** {'🐳 BALEINE DÉTECTÉE' if whale else '🌊 Normal'}"
-                ),
-                inline=False
-            )
             await interaction.followup.send(embed=embed)
 
         async def handle_all(self, interaction):
             await interaction.response.defer()
-            embed = discord.Embed(title="🌍 Radar Global Symbiosis V8.6 (Seuil 65%)", color=0x3498db)
+            embed = discord.Embed(title=f"🌍 Radar Global Symbiosis V9.0 (Seuil {SIGNAL_THRESHOLD}%)", color=0x3498db)
             for a_name, a_ticker in ASSETS.items():
                 s, _, _, p, atr_v, raw_v, _ = await analyze_asset(a_name, a_ticker)
                 if not s or p == 0:
                     embed.add_field(name=a_name, value="⚠️ Inaccessible / Fermé", inline=True)
                     continue
                 sc = s.get("Kelly_Optimizer_V7_Confirm", 0)
-                ml_s = raw_v.get('ml_score', 0) * 100
+                ins_s = raw_v.get('insider_score', 0) * 100
                 regime = raw_v.get('market_regime', 'RANGE')
                 action = "🟢 ACHAT" if sc >= SIGNAL_THRESHOLD else ("🔴 VENTE" if sc <= -SIGNAL_THRESHOLD else "🟡 ATTENTE")
                 market_str = "🟢" if is_market_open(a_name) else "🔴 Fermé"
                 embed.add_field(
                     name=f"{a_name} ({market_str})",
                     value=(
-                        f"**{action}** ({sc:+.0f}% | ML: {ml_s:+.0f}%)\n"
+                        f"**{action}** ({sc:+.0f}% | Insiders: {ins_s:+.0f}%)\n"
                         f"Prix : **{p:,.2f}$**\n"
                         f"Régime : `{regime}` (ADX {raw_v.get('adx', 0):.0f})"
                     ),
@@ -1534,8 +1820,8 @@ async def sniper(ctx):
 
     await ctx.send(
         embed=discord.Embed(
-            title="🎛️ Terminal Sniper Symbiosis V8.6 (Scan 10m | Seuil 65%)",
-            description="Sélectionne un actif pour inspecter ses indicateurs en temps réel ou scanne les 6 marchés.",
+            title=f"🎛️ Terminal Sniper Symbiosis V9.0 (Scan 10m | Seuil {SIGNAL_THRESHOLD}%)",
+            description="Sélectionne un actif pour inspecter ses indicateurs et ses flux d'initiés en temps réel.",
             color=0x2c3e50
         ),
         view=DashboardView()
@@ -1550,7 +1836,7 @@ async def marches(ctx):
         open_st = "🟢 Ouvert" if is_market_open(name) else "🔴 Fermé"
         can_enter = "✅ Entrées autorisées" if can_open_new_trade(name, "Standard") else "🛡️ Entrées bloquées (Protection Week-end)"
         e.add_field(name=name, value=f"{open_st}\n*{can_enter}*", inline=True)
-    e.set_footer(text=f"Heure UTC : {now_utc.strftime('%A %H:%M')} | Scan toutes les 10m | Seuil : {SIGNAL_THRESHOLD}%")
+    e.set_footer(text=f"Heure UTC : {now_utc.strftime('%A %H:%M')} | Scan 10m | Seuil : {SIGNAL_THRESHOLD}% | Max Pos: 1")
     await ctx.send(embed=e)
 
 
@@ -1606,7 +1892,7 @@ async def rl(ctx):
 
 @bot.command()
 async def portfolio(ctx):
-    e = discord.Embed(title="🏆 Top 10 Bots — Symbiosis V8.6", color=0xf1c40f)
+    e = discord.Embed(title="🏆 Top 10 Bots — Symbiosis V9.0", color=0xf1c40f)
     for idx, (n, d) in enumerate(sorted(paper_portfolio.items(), key=lambda x: x[1]['capital'], reverse=True)[:10], 1):
         pnl_pct = (d['capital'] - d['initial_capital']) / d['initial_capital'] * 100
         wr = (d['wins'] / d['trades'] * 100) if d['trades'] > 0 else 0
@@ -1623,7 +1909,7 @@ async def portfolio(ctx):
 async def ml(ctx):
     status_dict = ml_engine.get_status()
     e = discord.Embed(
-        title="🧠 Moteur Machine Learning V8.6 (Seuil ATR Dynamique)",
+        title="🧠 Moteur Machine Learning V9.0 (Seuil ATR Dynamique)",
         description=(
             "**Algorithme** : `GradientBoostingClassifier` équilibré (`max_depth=3`)\n"
             "**Horizon** : `+30m à 1h` | **Seuil** : `±0.85 × ATR_5m`"
@@ -1684,7 +1970,7 @@ async def lb(ctx):
             tc = sum(d['capital'] for _, d in sorted_bots)
             ti = sum(d['initial_capital'] for _, d in sorted_bots)
             e = discord.Embed(
-                title=f"🏆 Classement Général V8.6 — {len(sorted_bots)} Participants",
+                title=f"🏆 Classement Général V9.0 — {len(sorted_bots)} Participants",
                 description=build_page(self.page),
                 color=0xf1c40f
             )
@@ -1713,7 +1999,7 @@ async def metrics(ctx):
         fam = BOT_META.get(n, {}).get("famille", "Autre")
         familles[fam].append(n)
 
-    e = discord.Embed(title="📊 Performance par Famille V8.6 (100 Bots)", color=0x2ecc71)
+    e = discord.Embed(title="📊 Performance par Famille V9.0 (Brut vs Frais vs Net)", color=0x2ecc71)
     fam_results = []
     for fam, noms in familles.items():
         tc = sum(paper_portfolio[n]['capital'] for n in noms)
@@ -1723,14 +2009,15 @@ async def metrics(ctx):
         tw = sum(paper_portfolio[n]['wins'] for n in noms)
         wr = (tw / tt * 100) if tt > 0 else 0.0
         pnl = ((tc - ti) / ti) * 100 if ti > 0 else 0
-        fam_results.append((fam, tc, pnl, len(noms), tf, wr))
+        gross_diff = (tc - ti) + tf
+        fam_results.append((fam, tc, pnl, len(noms), tf, wr, gross_diff))
     fam_results.sort(key=lambda x: x[2], reverse=True)
 
-    for fam, tc, pnl, count, tf, wr in fam_results:
+    for fam, tc, pnl, count, tf, wr, gross_diff in fam_results:
         pnl_icon = "🟢" if pnl >= 0 else "🔴"
         e.add_field(
             name=f"🏷️ {fam} ({count} bots)",
-            value=f"{pnl_icon} Cap: **{tc:,.1f}$** ({pnl:+.2f}%) | WR Moy: **{wr:.1f}%** | Frais: -{tf:.2f}$",
+            value=f"{pnl_icon} Net: **{tc:,.1f}$** ({pnl:+.2f}%) | Brut: **{gross_diff:+.1f}$** | Frais: **-{tf:.1f}$** | WR: **{wr:.1f}%**",
             inline=False
         )
     await ctx.send(embed=e)
@@ -1738,7 +2025,7 @@ async def metrics(ctx):
 
 @bot.command()
 async def couts(ctx):
-    e = discord.Embed(title="💸 Leviers & Coûts de Friction V8.6", color=0xe74c3c)
+    e = discord.Embed(title="💸 Leviers & Coûts de Friction V9.0", color=0xe74c3c)
     for name in ASSETS:
         lev = LEVERAGE_MAP.get(name, 10)
         notional_ex = 75.0 * lev
@@ -1778,14 +2065,15 @@ async def resume(ctx):
     tt = sum(d['trades'] for _, d in all_bots)
     tw = sum(d['wins'] for _, d in all_bots)
     tf = sum(d.get('total_fees', 0.0) for _, d in all_bots)
+    gross_tot = (tc - ti) + tf
     wr = (tw / tt * 100) if tt > 0 else 0
     positives = sum(1 for _, d in all_bots if d['capital'] > d['initial_capital'])
     best = max(all_bots, key=lambda x: x[1]['capital'])
     worst = min(all_bots, key=lambda x: x[1]['capital'])
 
-    e = discord.Embed(title="📋 Résumé Exécutif Symbiosis V8.6 (Scan 10m | Seuil 65%)", color=0x2c3e50)
-    e.add_field(name="💰 AUM Global", value=f"**{tc:,.2f}$** ({((tc-ti)/ti*100):+.2f}%)\nFrais totaux : **-{tf:,.2f}$**", inline=True)
-    e.add_field(name="🎯 Activité & Rentabilité", value=f"Trades : **{tt}** (WR: **{wr:.1f}%**)\nBots positifs : **{positives}/100**", inline=True)
+    e = discord.Embed(title="📋 Résumé Exécutif Symbiosis V9.0 (Seuil 71% | Max 1 Pos)", color=0x2c3e50)
+    e.add_field(name="💰 AUM Global", value=f"**{tc:,.2f}$** ({((tc-ti)/ti*100):+.2f}%)\nBrut : **{gross_tot:+,.2f}$** | Frais : **-{tf:,.2f}$**", inline=True)
+    e.add_field(name="🎯 Activité & Rentabilité", value=f"Trades : **{tt}** (WR: **{wr:.1f}%**)\nBots > 300$ : **{positives}/100**", inline=True)
     e.add_field(name="🏆 Meilleur vs 💀 Pire", value=f"🥇 **{best[0]}** : {best[1]['capital']:.2f}$\n💀 **{worst[0]}** : {worst[1]['capital']:.2f}$", inline=False)
     await ctx.send(embed=e)
 
@@ -1956,7 +2244,7 @@ async def watchdog():
 @bot.event
 async def on_ready():
     await load_portfolio()
-    print(f"✅ Symbiosis Algorithm Trading V8.6 prêt ({len(paper_portfolio)} bots en ligne | Scan 10m | Seuil 65%).", flush=True)
+    print(f"✅ Symbiosis Algorithm Trading V9.0 prêt ({len(paper_portfolio)} bots | Seuil 71% | Insiders Intégrés & Audit).", flush=True)
     market_scanner.start()
     watchdog.start()
 

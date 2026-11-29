@@ -1,14 +1,18 @@
-# Symbiosis Algorithm Trading (V9.0)
-### Laboratoire Quantitatif Multi-Agents, Machine Learning & Intelligence en Essaim
+# Symbiosis Algorithm Trading (V10.0)
+### Laboratoire Quantitatif Multi-Agents, Machine Learning Triple-Barrier & Intelligence en Essaim
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)
-![Scikit-Learn](https://img.shields.io/badge/ML-GradientBoosting-orange?logo=scikit-learn&logoColor=white)
-![CCXT](https://img.shields.io/badge/Market_Data-CCXT_%26_yFinance-success)
-![Finnhub](https://img.shields.io/badge/SEC_Filings-Finnhub_API-1abc9c)
+![Scikit-Learn](https://img.shields.io/badge/ML-Triple--Barrier_GB-orange?logo=scikit-learn&logoColor=white)
+![CCXT](https://img.shields.io/badge/Markets-20_Global_Assets-success)
+![Finnhub](https://img.shields.io/badge/SEC_Filings-Direct_Form_4-1abc9c)
 ![Discord](https://img.shields.io/badge/Interface-Discord.py-5865F2?logo=discord&logoColor=white)
-![Status](https://img.shields.io/badge/Version-9.0_(100_Agents)-purple)
+![Status](https://img.shields.io/badge/Version-10.0_(Hybrid_5m%2F15m)-purple)
 
-**Symbiosis Algorithm Trading** est un laboratoire de recherche quantitative automatisé qui fait s'affronter en temps réel **100 robots de trading autonomes** sur 6 marchés mondiaux (**Bitcoin, Solana, Or, Argent, Platine et Pétrole WTI**).
+**Symbiosis Algorithm Trading** est un laboratoire de recherche quantitative automatisé qui fait s'affronter en temps réel **100 robots de trading autonomes** sur **20 marchés mondiaux à très fort volume** :
+* **Actions US Mega-Cap (NYSE / NASDAQ) :** NVIDIA, Tesla, Apple, Microsoft, Amazon, Meta, Alphabet, AMD, Palantir, Coinbase et Broadcom.
+* **Indices Boursiers Américains :** S&P 500 (`SPY`) et Nasdaq 100 (`QQQ`).
+* **Matières Premières Stratégiques :** Or, Argent, Pétrole WTI et Platine.
+* **Crypto-Actifs Majeurs (24/7) :** Bitcoin, Ethereum et Solana.
 
 Plutôt que de chercher un hypothétique « indicateur infaillible », ce projet étudie les marchés financiers sous l'angle de la **sélection naturelle**, de la **théorie des jeux** et de l'**intelligence en essaim (*Swarm Intelligence*)**.
 
@@ -27,14 +31,14 @@ C'est pour modéliser et vérifier empiriquement ces trois lois que **Symbiosis*
 
 ---
 
-## Fonctionnement Global de l'Écosystème
+## Architecture V10.0 : Duel Hybride `5m` vs `15m/1h` & Multi-Marchés
 
-Toutes les **10 minutes**, le moteur central interroge simultanément quatre dimensions d'information pour chacun des 6 actifs étudiés :
+Toutes les **10 minutes** (complétées par un **Gardien haute réactivité toutes les 2 minutes** pour le suivi exact des `High/Low` sur les positions ouvertes), le moteur central analyse en parallèle l'ensemble des marchés ouverts selon quatre piliers quantitatifs :
 
-* **La Micro et Macro-Structure des Prix (`CCXT` & `yFinance`) :** Croisement des tendances de fond sur 1 heure (EMA 50/200) avec la dynamique court terme sur 5 minutes (ATR, ADX, Bandes de Bollinger, Keltner, Ichimoku, Supertrend, VWAP institutionnel et flux de volumes OBV).
-* **Le Sentiment Lexical de l'Actualité (`NLP VADER` & `RSS/Finnhub`) :** Analyse sémantique en temps réel des dépêches financières mondiales pour quantifier la peur ou l'euphorie médiatique.
-* **La Scrutation des Initiés & Baleines (`InsiderEngine`) :** Inspection automatisée des formulaires officiels **SEC Form 4** aux États-Unis (achats/ventes réels sur le marché libre par les dirigeants des géants miniers, pétroliers et crypto) couplée à l'analyse de la profondeur du carnet d'ordres (*Orderbook Imbalance*).
-* **L'Inférence Prédictive (`Scikit-Learn`) :** Six modèles `GradientBoostingClassifier` (un par actif), ré-entraînés automatiquement toutes les 6 heures avec des seuils de labellisation dynamiques indexés sur la volatilité ($\pm 0,85 \times \text{ATR}$).
+* **Laboratoire Hybride Multi-Horizons (`SCALP_5M` vs `SWING_15M` vs `HYBRID`) :** Chaque actif est évalué simultanément sur **5 minutes**, **15 minutes** et **1 heure** (EMA 50/200 + Force Relative face au S&P 500). Une cohorte de bots opère en scalping `5m`, une seconde en swing intraday `15m/1h`, tandis qu'une troisième cohorte **Hybride** sélectionne dynamiquement pour chaque entreprise ou actif l'horizon temporel statistiquement le plus rentable (ex. privilégier le `15m/1h` sur NVIDIA et le `5m` sur Apple ou Solana).
+* **Scrutation Directe des Initiés & Baleines (`InsiderEngine`) :** Inspection automatisée des formulaires officiels **SEC Form 4** directement sur les entreprises américaines cotées (`NVDA`, `TSLA`, `AAPL`, `MSFT`, etc. : achats sur fonds propres `Code P` vs ventes `Code S` et indice `MSPR`), couplée au déséquilibre du carnet d'ordres (*Orderbook Imbalance*) sur les crypto-actifs.
+* **Machine Learning Triple-Barrier sans Data Leakage (`Scikit-Learn`) :** Jusqu'à **40 modèles `GradientBoostingClassifier`** (`5M` et `15M` sur les 20 actifs), entraînés avec labellisation *Triple-Barrier* (vérifiant si la barrière de gain est atteinte avant le Stop-Loss), séparation temporelle purgée (*Embargo Split*) et validation stricte par *Profit Factor* hors-échantillon ($\text{OOS PF} \ge 1,02$).
+* **Sentiment Lexical de l'Actualité (`NLP VADER` & `Finnhub / RSS`) :** Analyse sémantique mise en cache des dépêches financières spécifiques à chaque action, indice, matière première et crypto-monnaie.
 
 ---
 
@@ -42,43 +46,40 @@ Toutes les **10 minutes**, le moteur central interroge simultanément quatre dim
 
 Chaque agent dispose d'un capital initial virtuel de $300\,\$$ et appartient à l'une des 7 grandes familles évolutives :
 
-| Famille | Quota | Rôle dans le Laboratoire & Logique Quantitative |
+| Famille | Quota | Rôle dans le Laboratoire & Logique Quantitative V10.0 |
 | :--- | :---: | :--- |
-| **1. Confirmation (`_Confirm`)** | 22 | **Chasseurs de flux directionnels.** Inclut le champion historique **`Kelly_Optimizer_V7_Confirm`**, le suivi multi-timeframe, ainsi que des spécialistes du *Pullback* (achat sur repli), du *Squeeze* (explosion post-compression), des *Killzones* horaires (Londres/NY) et des flux d'initiés SEC (**`_Insider`**). |
-| **2. Retournement (`_Retourn`)** | 18 | **Exploitation des excès statistiques (*Mean Reversion*).** Jouent le retour vers le VWAP journalier, les divergences Prix/Volume OBV et les chasses à la liquidité (**`_StopHunt`**) après balayage des mèches extrêmes. |
-| **3. Caméléons (`_Cameleon`)** | 15 | **Agents polymorphes.** Mesurent en continu la force de la tendance via l'indice **ADX (14)** pour basculer automatiquement entre un cerveau *Confirmation* ($\text{ADX} \ge 25$) et un cerveau *Retournement* ($\text{ADX} < 25$). |
-| **4. Machine Learning (`_ML`)** | 15 | **Agents prédictifs.** Pilotés par les probabilités des arbres `GradientBoosting` à horizon 30–60 minutes, hybrides avec le volume, la macro-tendance ou les déclarations d'initiés. |
-| **5. Auto-Adaptatifs (`_RL`)** | 15 | **Apprentissage par renforcement en ligne (*Policy Gradient*).** Réécrivent leurs propres coefficients après chaque trade clôturé, mémorisent leurs actifs de prédilection (**`_Specialist`**) et ajustent dynamiquement leur seuil d'exigence (**`_AutoThresh`**). |
-| **6. Méta-Essaim (`_Meta`)** | 12 | **Intelligence collective.** Après une période d'observation stricte de 14 jours, ces bots n'analysent plus les graphiques mais **les positions des 88 autres bots** : ils copient le consensus du Top 10 (`Crowd_Top10`) ou prennent l'exact opposé des 5 pires bots (`Fade_Bottom5`). |
-| **7. Témoins (`_Temoin`)** | 3 | **Étalons scientifiques.** `Singe_Aleatoire` (bruit pur), `Le_Permabull` (100 % Long) et `Le_Permabear` (100 % Short) permettent de vérifier mathématiquement si la performance des autres familles relève du talent algorithmique ou du hasard. |
+| **1. Confirmation (`_Confirm`)** | 22 | **Chasseurs de flux directionnels.** Inclut la Force Relative face au S&P 500 (`WallStreet_RelStrength`), l'*Opening Range Breakout* (`ORB`), les spécialistes du *Pullback* multi-timeframe, du *Squeeze* certifié par le volume, des *Killzones* horaires (Londres/Wall Street) et des flux d'initiés SEC (**`_Insider`**). |
+| **2. Retournement (`_Retourn`)** | 18 | **Exploitation des excès statistiques protégée par filtre ADX.** Jouent le retour au VWAP, les divergences Prix/Volume OBV et les chasses à la liquidité (**`_StopHunt`**), avec interdiction stricte de shorter ou d'acheter à contre-courant d'une tendance macro violente ($\text{ADX} \ge 28$). |
+| **3. Caméléons (`_Cameleon`)** | 15 | **Agents polymorphes.** Basculent automatiquement entre leurs pondérations *Confirmation* ($\text{ADX} \ge 25$) et *Retournement* ($\text{ADX} < 25$) sans auto-annulation interne, et arbitrent dynamiquement entre horizons `5m` et `15m`. |
+| **4. Machine Learning (`_ML`)** | 15 | **Agents prédictifs multi-horizons.** Pilotés par les modèles *Triple-Barrier* `5M` et `15M` validés hors-échantillon, hybrides avec le volume, l'ORB, la force relative ou les déclarations SEC. |
+| **5. Auto-Adaptatifs (`_RL`)** | 15 | **Apprentissage par renforcement sur R-Multiple.** Ajustent leurs coefficients selon le gain brut rapporté au risque initial (*R-multiple*), mémorisent leurs marchés/horizons favoris (**`_Specialist`**) et régulent leur seuil dans un couloir borné ($67\,\% - 77,5\,\%$) avec décroissance temporelle anti-blocage. |
+| **6. Méta-Essaim (`_Meta`)** | 12 | **Intelligence collective sur signaux frais.** Après 10 jours d'observation, exploitent les signaux récents ($< 35\text{ min}$) des 88 autres bots : suivi du Top 10, inversion des 10 pires bots (`Fade_Bottom10`) et arbitrage de la cohorte d'horizon dominante (`Horizon_Arbiter`). |
+| **7. Témoins (`_Temoin`)** | 3 | **Étalons scientifiques.** `Singe_Aleatoire` (bruit et horizon aléatoires), `Le_Permabull` (100 % Long `15M`) et `Le_Permabear` (100 % Short `5M`) servent de groupe de contrôle mathématique. |
 
 ---
 
-## Ingénierie du Risque & Calibration V9.0
+## Ingénierie du Risque & Calibration V10.0
 
-Pour survivre aux coûts de friction réels (Frais Maker `0,02 %`, Spread/Slippage `0,08 %`, Funding `0,06 %/jour`), le moteur applique une discipline institutionnelle stricte :
+Pour maîtriser les coûts de friction réels (`0,16 %` A/R tout compris + `0,04 %/jour` de financement), la V10.0 applique une gestion du risque de grade institutionnel :
 
-* **Sélectivité Haute Conviction (Seuil 71 % & Position Unique) :** Aucun agent standard n'est autorisé à ouvrir une position sans atteindre un score de confluence de **71 %**, avec une limite stricte d'**une seule position active à la fois** par bot et un temps de repos obligatoire après chaque clôture (45 min après un gain, 90 min après une perte).
-* **Plancher d'ATR Anti-Frais & Prise de Profit Partielle (TP1 + Break-Even) :** L'ouverture est bloquée si la volatilité est trop faible pour couvrir au moins 3,6 fois les frais aller-retour. À **$+1,8 \times \text{ATR}$ (TP1)**, le bot sécurise 50 % de ses gains en banque et déplace son Stop-Loss au *Break-Even* majoré des frais, laissant courir le solde vers le **TP2 ($+3,8 \times \text{ATR}$)**.
-* **Détecteur de Choc (`shock_anticipation`) :** Pénalise les marchés indécis (ADX < 20) et les contradictions d'indicateurs, mais possède un coupe-circuit prioritaire capable de détecter les anomalies de volumes (*Baleines*, *Squeeze*, *Stop-Hunt*) pour anticiper les décrochages violents.
-* **Bouclier Anti-Gap du Week-end :** Sur les matières premières (Or, Argent, Platine, Pétrole), gel des entrées le vendredi dès 19h00 UTC et clôture préventive à 21h00 UTC des positions fragiles avant la fermeture hebdomadaire des marchés.
-* **Dimensionnement par Demi-Critère de Kelly :** Modulation dynamique de la marge engagée entre 12 % et 35 % selon l'espérance mathématique prouvée de chaque agent :
-  $$f^* = \frac{1}{2} \left( p - \frac{1 - p}{b} \right)$$
+* **Leviers Réalistes par Classe d'Actifs :** `2x` à `3x` sur les Actions US (`NVDA`, `TSLA`, `AAPL`...), `5x` sur les Indices (`SPY`, `QQQ`), et `4x` à `6x` sur les Matières Premières et Crypto-actifs, avec planchers d'ATR distincts (`0,28 %` en `5m` et `0,48 %` en `15m`).
+* **Prise de Profit Asymétrique & Gardien 2 Minutes :** À **$+2,10 \times \text{ATR}$ (TP1)**, le bot sécurise **35 %** de sa position et place son Stop-Loss au *Break-Even* majoré, laissant courir **65 %** de la position vers le **TP2 ($+4,40 \times \text{ATR}$)** sous protection d'un *Trailing Stop* activé à $+2,50 \times \text{ATR}$. Les extrêmes `High/Low` sont surveillés toutes les **2 minutes**.
+* **Gestion des Sessions NYSE/NASDAQ & Boucliers Anti-Gap :** Respect natif des horaires de Wall Street (`09:30–16:00 America/New_York`, gestion automatique EST/EDT) et des Futures CME, avec clôture préventive des positions fragiles avant les gaps nocturnes et du week-end.
+* **Vrai Demi-Critère de Kelly Empirique :** Dimensionnement strictement proportionnel au capital réel du bot à partir de son **vrai Payoff Ratio net observé** ($b = \text{Gain Moyen Net} / \text{Perte Moyenne Nette}$) :
+  $$f^* = 0,55 \times \left( p - \frac{1 - p}{b} \right)$$
 
 ---
 
-## Interface de Contrôle & Télémétrie Discord
+## Interface de Contrôle & Audit Institutionnel 12 Sections
 
-Le laboratoire est intégralement pilotable depuis Discord, qui sert à la fois de salle des marchés, d'outil d'audit et d'arène de compétition (un opérateur humain pouvant affronter les 100 bots avec les mêmes règles de frais) :
+Le laboratoire est intégralement pilotable depuis Discord :
 
-* `!sniper` : Tableau de bord interactif par actif (Prix, ATR %, Régime ADX, Détecteur de Choc, Score Initiés SEC, Prédiction ML et Consensus des familles).
-* `!insiders` : Rapport détaillé de l'agent web scrutant les achats/ventes des dirigeants (`SEC Form 4 : Code P vs Code S`) et les murs d'ordres *Whales*.
-* `!audit` : Génère et exporte un fichier complet de diagnostic (`symbiosis_audit_v9.txt`) détaillant les PnL Bruts vs Frais vs Nets, la rentabilité par marché, la durée moyenne des trades et les statistiques CSV des 100 bots.
-* `!lb` & `!portfolio` : Classement général paginé des 100 bots et focus sur l'élite du Top 10.
-* `!chasse` : Suivi de l'incubation de 14 jours et des cibles traquées par les Méta-Bots (`Crowd_Top10` & `Fade_Bottom5`).
-* `!ml` & `!rl` : Inspection des métriques de validation des modèles `GradientBoosting` et de la mutation des poids des bots Auto-Adaptatifs.
-* `!marches`, `!couts`, `!allpos`, `!resume` : Outils de supervision macro-économique et comptable du fonds.
-* `!buy <actif>`, `!sell <actif>`, `!close <actif>`, `!mypos`, `!mystats`, `!rank` : Commandes dédiées au trader humain.
+* `!audit` : Génère le dossier complet **`symbiosis_audit_v10.txt` en 12 sections** (*Profit Factor*, *Payoff Ratio*, *Expectancy*, *Sharpe/Sortino*, décomposition de la friction, **duel `SCALP 5M` vs `SWING 15M` global et sur chacun des 20 marchés**, asymétrie `LONG` vs `SHORT`, excursions `MFE/MAE` en ATR, matrices par régime ADX / session horaire / tranche de score, attribution d'Alpha des 18 indicateurs, santé ML/RL, *bottlenecks* et export CSV enrichi).
+* `!hybride` : Tableau de bord en direct comparant les performances `5M` vs `15M` globalement et actif par actif.
+* `!sniper` : Menu déroulant interactif sur les **20 marchés** (double lecture `5M` et `15M`, Force Relative S&P 500, Régime ADX, ML et Insiders SEC).
+* `!insiders [actions|matieres|crypto]` : Scrutation des achats/ventes `SEC Form 4` directs sur les géants américains et carnets d'ordres *Whales*.
+* `!lb`, `!portfolio`, `!chasse`, `!ml`, `!rl`, `!metrics`, `!marches`, `!couts`, `!allpos`, `!resume` : Supervision temps réel de l'essaim.
+* `!buy <actif>`, `!sell <actif>`, `!close <actif>`, `!mypos`, `!mystats`, `!rank` : Arène de trading humain sur les 20 actifs (`nvda`, `tsla`, `aapl`, `sp500`, `btc`, `or`...).
 
 ---
 
